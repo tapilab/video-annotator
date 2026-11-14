@@ -28,7 +28,7 @@ __all__ = [
     "SEARCH_ENDPOINT", "SEARCH_ADMIN_KEY", "SEARCH_INDEX_NAME",
     "AZURE_STORAGE_ACCOUNT", "AZURE_STORAGE_KEY", "PENDING_CONTAINER",
     "ms_to_ts", "ms_to_seconds", "detect_url_type", "format_timestamp", "elapsed_since",
-    "get_stored_videos", "get_label_counts", "filter_videos", "delete_video_by_id",
+    "get_stored_videos", "get_label_counts", "get_segments_with_label", "filter_videos", "delete_video_by_id",
     "generate_video_id", "get_box_audio_url", "fetch_box_audio_bytes",
     "build_video_link", "get_pending_uploads", "save_pending_uploads",
 ]
@@ -215,6 +215,33 @@ def get_label_counts() -> Dict[str, int]:
     except Exception as e:
         print(f"get_label_counts failed: {e}")
         return {}
+
+
+def get_segments_with_label(label: str, limit: int = 2000) -> List[Dict]:
+    """Return up to limit segments that currently have label, as {segment_key, text}."""
+    if not SEARCH_ENDPOINT or not SEARCH_ADMIN_KEY:
+        return []
+    url = f"{SEARCH_ENDPOINT}/indexes/{SEARCH_INDEX_NAME}/docs/search?api-version=2024-07-01"
+    headers = {"api-key": SEARCH_ADMIN_KEY, "Content-Type": "application/json"}
+    escaped = label.replace("'", "''")
+    segments, skip = [], 0
+    while len(segments) < limit:
+        payload = {
+            "search": "*",
+            "filter": f"pred_labels/any(l: l eq '{escaped}')",
+            "select": "segment_key,text",
+            "orderby": "segment_key asc",
+            "top": min(1000, limit - len(segments)),
+            "skip": skip,
+        }
+        r = requests.post(url, headers=headers, json=payload, timeout=30)
+        r.raise_for_status()
+        docs = r.json().get("value", [])
+        segments.extend({"segment_key": d["segment_key"], "text": d.get("text") or ""} for d in docs)
+        if len(docs) < payload["top"]:
+            break
+        skip += len(docs)
+    return segments
 
 
 def filter_videos(videos: List[Dict], text: str) -> List[Dict]:

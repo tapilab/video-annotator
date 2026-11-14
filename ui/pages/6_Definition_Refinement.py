@@ -3,6 +3,7 @@
 """
 
 import os
+import random
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List
@@ -12,7 +13,7 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
-from utils import get_label_counts
+from utils import SEARCH_FN_URL, get_label_counts, get_segments_with_label
 
 load_dotenv()
 JUDGE_SEGMENTS_URL = os.environ.get("JUDGE_SEGMENTS_URL", "")
@@ -23,6 +24,8 @@ BATCH_SIZE = 10  # most segments JudgeSegments accepts per request
 WORKERS = 5
 AGREE_VALUES = {"true", "1", "yes", "y", "x"}
 COPY_RUN = 5  # words in a row shared with an expert sample that count as copied
+TEST_TAGGED = 15
+TEST_UNTAGGED = 15
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -160,6 +163,26 @@ def request_rewrite(label: str, note: str, previous_draft: str) -> str:
         print(f"RewriteDefinition failed: {r.status_code} {r.text[:300]}")
         raise RuntimeError("Couldn't write a new description. Please try again.")
     return r.json()["description"]
+
+
+def choose_test_segments(label: str, expert_texts: List[str]) -> List[Dict]:
+    """Random tagged segments (same each round) plus untagged ones from a hybrid search on the label name."""
+    skip = {t.strip() for t in expert_texts}
+    tagged = [s for s in get_segments_with_label(label) if s["text"].strip() and s["text"].strip() not in skip]
+    tagged = random.Random(label).sample(tagged, min(TEST_TAGGED, len(tagged)))
+
+    r = requests.post(
+        SEARCH_FN_URL,
+        json={"q": label, "mode": "hybrid", "top": TEST_UNTAGGED + len(skip) + 5, "exclude_labels": [label]},
+        timeout=60,
+    )
+    r.raise_for_status()
+    untagged = []
+    for hit in r.json().get("hits", []):
+        text = (hit.get("text") or "").strip()
+        if text and text not in skip and len(untagged) < TEST_UNTAGGED:
+            untagged.append({"segment_key": hit["segment_key"], "text": text})
+    return [{**s, "tagged": True} for s in tagged] + [{**s, "tagged": False} for s in untagged]
 
 
 def cancel_draft(label: str) -> None:
@@ -319,5 +342,19 @@ if draft:
     col_cancel.button("Cancel", on_click=cancel_draft, args=(label,))
     if label in approved and approved[label] == edited.strip():
         st.success("Approved. This description will be tested next.")
+        tests = st.session_state.setdefault("refine_tests", {})
+        if label not in tests:
+            with st.spinner("Choosing test segments…"):
+                try:
+                    tests[label] = choose_test_segments(label, sample_texts)
+                except Exception as e:
+                    print(f"choose_test_segments failed for {label}: {e}")
+                    st.error("Couldn't choose test segments right now. Please try again in a moment.")
+                    st.stop()
+        test = tests[label]
+        n_tagged = sum(s["tagged"] for s in test)
+        with st.expander(f"Test segments: {n_tagged} with this label, {len(test) - n_tagged} without"):
+            for s in test:
+                st.caption(("With label · " if s["tagged"] else "Without label · ") + s["text"][:300])
     elif label in approved:
         st.info("You've changed the description since approving it. Approve again to use the new text.")

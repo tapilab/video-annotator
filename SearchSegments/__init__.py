@@ -18,6 +18,7 @@ Input: POST with:
   - top: Number of results to return (1-50)
   - k: Vector recall depth for vector/hybrid modes
   - video_ids (list) or video_id, start_ms, end_ms: Optional filters
+  - exclude_labels: Optional list; leaves out segments that have any of these labels
 
 Output: JSON with search mode, total count, and ranked hits array
 """
@@ -43,6 +44,7 @@ def _build_filter(
     end_ms: Optional[int],
     labels: Optional[List[str]] = None,
     label_match: str = "any",
+    exclude_labels: Optional[List[str]] = None,
 ) -> Optional[str]:
     clauses = ["video_id ne null"]
     if video_ids:
@@ -60,6 +62,8 @@ def _build_filter(
         else:  # "any"
             any_clause = " or ".join(f"l eq '{name}'" for name in escaped)
             clauses.append(f"pred_labels/any(l: {any_clause})")
+    for name in exclude_labels or []:
+        clauses.append(f"not pred_labels/any(l: l eq '{_escape_odata_string(name)}')")
     return " and ".join(clauses) if clauses else None
 
 
@@ -132,7 +136,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         if not q:
             payload["orderby"] = "video_id asc, start_ms asc"
 
-        odata_filter = _build_filter(video_ids, start_ms, end_ms, labels, label_match)
+        odata_filter = _build_filter(video_ids, start_ms, end_ms, labels, label_match, body.get("exclude_labels"))
         if odata_filter:
             payload["filter"] = odata_filter
 
