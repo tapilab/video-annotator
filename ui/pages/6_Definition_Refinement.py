@@ -185,6 +185,52 @@ def choose_test_segments(label: str, expert_texts: List[str]) -> List[Dict]:
     return [{**s, "tagged": True} for s in tagged] + [{**s, "tagged": False} for s in untagged]
 
 
+def judge_items(label: str, description, items: List[tuple]) -> requests.Response:
+    body = {"label_name": label, "segments": [{"segment_id": item_id, "text": text} for item_id, text in items]}
+    if description:
+        body["description"] = description
+    return requests.post(JUDGE_SEGMENTS_URL, json=body, timeout=180)
+
+
+def run_test(label: str, description: str, test: List[Dict], expert_rows: List[Dict]) -> Dict:
+    """Judge the test and expert segments with the current and the new description, with a progress bar."""
+    items = [(f"test-{i}", s["text"]) for i, s in enumerate(test)]
+    items += [(f"expert-{i}", r["text"]) for i, r in enumerate(expert_rows)]
+    tasks = [(version, desc, items[s:s + BATCH_SIZE])
+             for version, desc in (("old", None), ("new", description))
+             for s in range(0, len(items), BATCH_SIZE)]
+
+    decisions: Dict[str, Dict] = {"old": {}, "new": {}}
+    progress = st.progress(0.0, text="Testing…")
+    with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+        futures = {executor.submit(judge_items, label, desc, batch): (version, batch) for version, desc, batch in tasks}
+        for n, future in enumerate(as_completed(futures), 1):
+            version, batch = futures[future]
+            results = {}
+            try:
+                resp = future.result()
+                if resp.status_code < 400:
+                    results = resp.json().get("results", {})
+                else:
+                    print(f"JudgeSegments test batch failed for {label}: {resp.status_code} {resp.text[:300]}")
+            except Exception as e:
+                print(f"JudgeSegments test request failed for {label}: {e}")
+            for item_id, _ in batch:
+                decision = results.get(item_id)
+                decisions[version][item_id] = None if decision is None else bool(decision["applied"])
+            progress.progress(n / len(tasks), text=f"Testing… {n}/{len(tasks)}")
+    progress.empty()
+
+    def pair(item_id):
+        return {"old": decisions["old"].get(item_id), "new": decisions["new"].get(item_id)}
+    return {
+        "description": description,
+        "test": [{**s, **pair(f"test-{i}")} for i, s in enumerate(test)],
+        "expert": [{"text": r["text"], "expert_agrees": r["expert_agrees"], **pair(f"expert-{i}")}
+                   for i, r in enumerate(expert_rows)],
+    }
+
+
 def cancel_draft(label: str) -> None:
     st.session_state.refine_drafts.pop(label, None)
     st.session_state.refine_approved.pop(label, None)
@@ -356,5 +402,22 @@ if draft:
         with st.expander(f"Test segments: {n_tagged} with this label, {len(test) - n_tagged} without"):
             for s in test:
                 st.caption(("With label · " if s["tagged"] else "Without label · ") + s["text"][:300])
+
+        runs = st.session_state.setdefault("refine_runs", {})
+        run = runs.get(label)
+        if run and run["description"] != approved[label]:
+            st.info("The approved description changed since the last test. Run the test again.")
+            run = None
+        if st.button("Run test again" if run else "Run test", type="primary"):
+            expert_rows = [r for r in rows if r["label"] == label]
+            runs[label] = run_test(label, approved[label], test, expert_rows)
+            st.rerun()
+        if run:
+            checked = [s for s in run["test"] if s["old"] is not None and s["new"] is not None]
+            changed = [s for s in checked if s["old"] != s["new"]]
+            missing = len(run["test"]) - len(checked) + sum(r["old"] is None or r["new"] is None for r in run["expert"])
+            st.write(f"Test finished: the two descriptions disagree on **{len(changed)} of {len(checked)}** test segments.")
+            if missing:
+                st.warning(f"{missing} segments couldn't be checked. Run the test again to retry them.")
     elif label in approved:
         st.info("You've changed the description since approving it. Approve again to use the new text.")
