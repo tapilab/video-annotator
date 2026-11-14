@@ -28,7 +28,7 @@ __all__ = [
     "SEARCH_ENDPOINT", "SEARCH_ADMIN_KEY", "SEARCH_INDEX_NAME",
     "AZURE_STORAGE_ACCOUNT", "AZURE_STORAGE_KEY", "PENDING_CONTAINER",
     "ms_to_ts", "ms_to_seconds", "detect_url_type", "format_timestamp", "elapsed_since",
-    "get_stored_videos", "filter_videos", "delete_video_by_id",
+    "get_stored_videos", "get_label_counts", "filter_videos", "delete_video_by_id",
     "generate_video_id", "get_box_audio_url", "fetch_box_audio_bytes",
     "build_video_link", "get_pending_uploads", "save_pending_uploads",
 ]
@@ -198,6 +198,23 @@ def get_stored_videos(
         print(f"get_stored_videos failed: {e}")
         st.error("Couldn't retrieve videos right now — the search service didn't respond. Please try again in a moment.")
         return []
+
+
+def get_label_counts() -> Dict[str, int]:
+    """Return {label name: number of segments with that label} from the index."""
+    if not SEARCH_ENDPOINT or not SEARCH_ADMIN_KEY:
+        return {}
+    url = f"{SEARCH_ENDPOINT}/indexes/{SEARCH_INDEX_NAME}/docs/search?api-version=2024-07-01"
+    headers = {"api-key": SEARCH_ADMIN_KEY, "Content-Type": "application/json"}
+    payload = {"search": "*", "top": 0, "facets": ["pred_labels,count:1000"]}
+    try:
+        r = requests.post(url, headers=headers, json=payload, timeout=30)
+        r.raise_for_status()
+        facets = r.json().get("@search.facets", {}).get("pred_labels", [])
+        return {f["value"]: f["count"] for f in facets}
+    except Exception as e:
+        print(f"get_label_counts failed: {e}")
+        return {}
 
 
 def filter_videos(videos: List[Dict], text: str) -> List[Dict]:

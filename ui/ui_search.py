@@ -510,5 +510,6 @@ pg_manage = st.Page("pages/2_Manage_Videos.py",               title="Manage Vide
 pg_labels = st.Page("pages/3_Label_Management.py",            title="Label Management",   icon="🏷️")
 pg_eval   = st.Page("pages/4_Label_Evaluation.py",            title="Label Evaluation",   icon="📊")
 pg_diag   = st.Page("pages/5_System_Diagnostics.py",          title="System Diagnostics", icon="⚙️")
+pg_refine = st.Page("pages/6_Definition_Refinement.py",       title="Definition Refinement", icon="✏️")
 
-st.navigation([pg_search, pg_upload, pg_manage, pg_labels, pg_eval, pg_diag]).run()
+st.navigation([pg_search, pg_upload, pg_manage, pg_labels, pg_eval, pg_refine, pg_diag]).run()
