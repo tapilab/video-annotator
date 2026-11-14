@@ -6,6 +6,7 @@ import os
 import random
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Dict, List
 
 import pandas as pd
@@ -13,7 +14,7 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
-from utils import SEARCH_FN_URL, get_label_counts, get_segments_with_label
+from utils import SEARCH_FN_URL, get_label_counts, get_segments_with_label, save_refinement_reviews
 
 load_dotenv()
 JUDGE_SEGMENTS_URL = os.environ.get("JUDGE_SEGMENTS_URL", "")
@@ -401,7 +402,7 @@ if draft:
         n_tagged = sum(s["tagged"] for s in test)
         with st.expander(f"Test segments: {n_tagged} with this label, {len(test) - n_tagged} without"):
             for s in test:
-                st.caption(("With label · " if s["tagged"] else "Without label · ") + s["text"][:300])
+                st.caption(s["text"][:300])
 
         runs = st.session_state.setdefault("refine_runs", {})
         run = runs.get(label)
@@ -419,5 +420,53 @@ if draft:
             st.write(f"Test finished: the two descriptions disagree on **{len(changed)} of {len(checked)}** test segments.")
             if missing:
                 st.warning(f"{missing} segments couldn't be checked. Run the test again to retry them.")
+
+            # --- Blind review of the segments where the descriptions disagree ---
+            answers = run.setdefault("answers", {})
+            queue = sorted(changed, key=lambda s: random.Random(f"{label}|{s['segment_key']}").random())
+            pending = [s for s in queue if s["segment_key"] not in answers]
+            if not queue:
+                st.info("Nothing to review: both descriptions gave the same answer on every test segment.")
+            elif pending:
+                st.markdown("**Review the segments where they disagree**")
+                st.caption("Decide whether the label applies. You won't see which description said what.")
+                st.progress(len(answers) / len(queue), text=f"{len(answers)} of {len(queue)} reviewed")
+                segment = pending[0]
+                with st.container(border=True):
+                    st.markdown(f"**Does “{label}” apply to this segment?**")
+                    st.write(segment["text"])
+                    col_yes, col_no = st.columns(2)
+                    if col_yes.button("Applies", key=f"review_yes_{label}_{segment['segment_key']}"):
+                        answers[segment["segment_key"]] = True
+                        st.rerun()
+                    if col_no.button("Doesn't apply", key=f"review_no_{label}_{segment['segment_key']}"):
+                        answers[segment["segment_key"]] = False
+                        st.rerun()
+                if answers and st.button("Undo last answer"):
+                    answers.pop(next(reversed(answers)))
+                    st.rerun()
+            elif not run.get("saved"):
+                reviewed_at = datetime.now(timezone.utc).isoformat()
+                records = [{
+                    "label": label,
+                    "segment_key": s["segment_key"],
+                    "text": s["text"],
+                    "applies": answers[s["segment_key"]],
+                    "old_description": current["description"],
+                    "new_description": run["description"],
+                    "old_applied": s["old"],
+                    "new_applied": s["new"],
+                    "reviewed_at": reviewed_at,
+                } for s in queue]
+                try:
+                    save_refinement_reviews(records)
+                    run["saved"] = True
+                    st.rerun()
+                except Exception as e:
+                    print(f"save_refinement_reviews failed: {e}")
+                    st.error("Couldn't save your answers. They're still kept here, so you can try again.")
+                    st.button("Try saving again")
+            else:
+                st.success(f"All {len(queue)} segments reviewed and saved.")
     elif label in approved:
         st.info("You've changed the description since approving it. Approve again to use the new text.")

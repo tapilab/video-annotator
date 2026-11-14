@@ -30,7 +30,7 @@ __all__ = [
     "ms_to_ts", "ms_to_seconds", "detect_url_type", "format_timestamp", "elapsed_since",
     "get_stored_videos", "get_label_counts", "get_segments_with_label", "filter_videos", "delete_video_by_id",
     "generate_video_id", "get_box_audio_url", "fetch_box_audio_bytes",
-    "build_video_link", "get_pending_uploads", "save_pending_uploads",
+    "build_video_link", "get_pending_uploads", "save_pending_uploads", "save_refinement_reviews",
 ]
 
 # =============================================================================
@@ -45,6 +45,7 @@ SEARCH_INDEX_NAME = os.environ.get("SEARCH_INDEX_NAME", "segments")
 AZURE_STORAGE_ACCOUNT = os.environ.get("AZURE_STORAGE_ACCOUNT", "storagevideoannotator")
 AZURE_STORAGE_KEY = os.environ.get("AZURE_STORAGE_KEY", "")
 PENDING_CONTAINER = os.environ.get("PENDING_CONTAINER", "uploads")
+LABELS_CONTAINER = os.environ.get("LABELS_CONTAINER", "labels")
 
 # =============================================================================
 # UTILITY FUNCTIONS
@@ -342,6 +343,21 @@ def save_pending_uploads(pending: Dict[str, Any]) -> None:
         pass
     bc = service.get_blob_client(container=PENDING_CONTAINER, blob="pending.json")
     bc.upload_blob(json.dumps(pending, ensure_ascii=False), overwrite=True)
+
+
+def save_refinement_reviews(records: List[Dict]) -> None:
+    """Append blind-review answers to labels/refinement_reviews.json."""
+    service = BlobServiceClient(
+        account_url=f"https://{AZURE_STORAGE_ACCOUNT}.blob.core.windows.net",
+        credential=AZURE_STORAGE_KEY,
+    )
+    bc = service.get_blob_client(container=LABELS_CONTAINER, blob="refinement_reviews.json")
+    try:
+        existing = json.loads(bc.download_blob().readall())
+    except ResourceNotFoundError:
+        existing = []
+    existing.extend(records)
+    bc.upload_blob(json.dumps(existing, ensure_ascii=False), overwrite=True)
 
 
 # =============================================================================
