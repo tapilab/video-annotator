@@ -3,6 +3,7 @@
 """
 
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List
 
@@ -15,15 +16,68 @@ from utils import get_label_counts
 
 load_dotenv()
 JUDGE_SEGMENTS_URL = os.environ.get("JUDGE_SEGMENTS_URL", "")
+REWRITE_DEFINITION_URL = os.environ.get("REWRITE_DEFINITION_URL", "")
+MANAGE_LABELS_URL = os.environ.get("MANAGE_LABELS_URL", "")
 APP_TITLE = "VANTAGE-AI: Video ANnotation, TAGging & Exploration"
 BATCH_SIZE = 10  # most segments JudgeSegments accepts per request
 WORKERS = 5
 AGREE_VALUES = {"true", "1", "yes", "y", "x"}
+COPY_RUN = 5  # words in a row shared with an expert sample that count as copied
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def cached_label_counts() -> Dict[str, int]:
     return get_label_counts()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def cached_labels() -> Dict[str, Dict]:
+    """Return {name: label} for active labels, or {} if the label service didn't respond."""
+    try:
+        r = requests.get(MANAGE_LABELS_URL, timeout=30)
+        r.raise_for_status()
+        return {l["name"]: l for l in r.json().get("labels", [])}
+    except Exception as e:
+        print(f"Label lookup failed: {e}")
+        return {}
+
+
+def _words(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+
+def copied_phrases(draft: str, texts: List[str]) -> List[str]:
+    """Stretches of the draft made of COPY_RUN-word runs that also appear in any of texts."""
+    sample_runs = set()
+    for t in texts:
+        w = _words(t)
+        sample_runs.update(" ".join(w[i:i + COPY_RUN]) for i in range(len(w) - COPY_RUN + 1))
+    words = _words(draft)
+    covered = [False] * len(words)
+    for i in range(len(words) - COPY_RUN + 1):
+        if " ".join(words[i:i + COPY_RUN]) in sample_runs:
+            covered[i:i + COPY_RUN] = [True] * COPY_RUN
+    spans, current = [], []
+    for word, is_copied in zip(words, covered):
+        if is_copied:
+            current.append(word)
+        elif current:
+            spans.append(" ".join(current))
+            current = []
+    if current:
+        spans.append(" ".join(current))
+    return spans
+
+
+def new_specifics(draft: str, known_text: str) -> List[str]:
+    """Capitalized words (not starting a sentence) and numbers in the draft that known_text doesn't have."""
+    known = set(_words(known_text))
+    found = []
+    for sentence in re.split(r"(?<=[.!?])\s+", draft or ""):
+        for word in re.findall(r"[A-Za-z0-9']+", sentence)[1:]:
+            if (word[0].isupper() or word.isdigit()) and word.lower() not in known and word not in found:
+                found.append(word)
+    return found
 
 
 def read_expert_file(file) -> List[Dict]:
@@ -89,6 +143,29 @@ def run_comparison(rows: List[Dict]) -> None:
                                    model_reasoning=decision.get("rationale"), status="done")
             progress.progress(n / len(tasks), text=f"Checking samples… {n}/{len(tasks)}")
     progress.empty()
+
+
+def request_rewrite(label: str, note: str, previous_draft: str) -> str:
+    """Return a new description, or raise RuntimeError with a message to show."""
+    try:
+        r = requests.post(
+            REWRITE_DEFINITION_URL,
+            json={"label_name": label, "note": note, "previous_draft": previous_draft},
+            timeout=180,
+        )
+    except Exception as e:
+        print(f"RewriteDefinition request failed: {e}")
+        raise RuntimeError("Couldn't reach the rewriting service. Please try again in a moment.")
+    if r.status_code >= 400:
+        print(f"RewriteDefinition failed: {r.status_code} {r.text[:300]}")
+        raise RuntimeError("Couldn't write a new description. Please try again.")
+    return r.json()["description"]
+
+
+def cancel_draft(label: str) -> None:
+    st.session_state.refine_drafts.pop(label, None)
+    st.session_state.refine_approved.pop(label, None)
+    st.session_state.pop(f"refine_edit_{label}", None)
 
 
 st.title(APP_TITLE, anchor=False)
@@ -180,3 +257,67 @@ for label in selected:
             if r["comment"]:
                 st.caption(f"Expert comment: {r['comment']}")
             st.divider()
+
+# --- Rewrite one selected label's description ---
+st.subheader("Refine a label", anchor=False)
+if not selected:
+    st.caption("Select a label in the table to refine its description.")
+    st.stop()
+if not REWRITE_DEFINITION_URL or not MANAGE_LABELS_URL:
+    st.error("REWRITE_DEFINITION_URL and MANAGE_LABELS_URL must be configured in .env")
+    st.stop()
+
+label = st.selectbox("Label to refine", selected, key="refine_label")
+current = cached_labels().get(label)
+if not current:
+    cached_labels.clear()
+    st.warning("Couldn't find this label in the label library. Please try again in a moment.")
+    st.stop()
+drafts = st.session_state.setdefault("refine_drafts", {})
+approved = st.session_state.setdefault("refine_approved", {})
+draft = drafts.get(label)
+
+note = st.text_area(
+    "What's wrong with the current description?",
+    key=f"refine_note_{label}",
+    placeholder="e.g., Too broad: it catches general criticism of doctors, not distrust of expert consensus.",
+)
+if st.button("Regenerate" if draft else "Write new description", type="primary", disabled=not note.strip()):
+    with st.spinner("Writing a new description…"):
+        try:
+            new_description = request_rewrite(label, note.strip(), draft or "")
+        except RuntimeError as e:
+            st.error(str(e))
+            st.stop()
+    drafts[label] = new_description
+    approved.pop(label, None)
+    st.session_state[f"refine_edit_{label}"] = new_description
+    st.rerun()
+
+if draft:
+    col_old, col_new = st.columns(2)
+    with col_old:
+        st.markdown("**Current description**")
+        st.write(current["description"])
+    with col_new:
+        edited = st.text_area("New description (you can edit it)", key=f"refine_edit_{label}", height=200)
+    examples = current.get("examples") or []
+    if examples:
+        st.caption("Examples (unchanged): " + " · ".join(examples))
+
+    sample_texts = [r["text"] for r in rows if r["label"] == label]
+    copied = copied_phrases(edited, sample_texts)
+    specifics = new_specifics(edited, " ".join([label, current["description"], *examples]))
+    if copied:
+        st.warning("Shares wording with this label's expert samples: " + "; ".join(f"“{c}”" for c in copied))
+    if specifics:
+        st.warning("New names or numbers not in the current description: " + ", ".join(specifics))
+
+    col_approve, col_cancel = st.columns(2)
+    if col_approve.button("Approve", type="primary", disabled=not edited.strip()):
+        approved[label] = edited.strip()
+    col_cancel.button("Cancel", on_click=cancel_draft, args=(label,))
+    if label in approved and approved[label] == edited.strip():
+        st.success("Approved. This description will be tested next.")
+    elif label in approved:
+        st.info("You've changed the description since approving it. Approve again to use the new text.")
