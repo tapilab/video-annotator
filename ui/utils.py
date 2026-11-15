@@ -30,7 +30,7 @@ __all__ = [
     "ms_to_ts", "ms_to_seconds", "detect_url_type", "format_timestamp", "elapsed_since",
     "get_stored_videos", "get_label_counts", "get_segments_with_label", "filter_videos", "delete_video_by_id",
     "generate_video_id", "get_box_audio_url", "fetch_box_audio_bytes",
-    "build_video_link", "get_pending_uploads", "save_pending_uploads", "save_refinement_reviews",
+    "build_video_link", "get_pending_uploads", "save_pending_uploads", "save_refinement_reviews", "save_definition_suggestion",
 ]
 
 # =============================================================================
@@ -231,7 +231,7 @@ def get_segments_with_label(label: str, limit: int = 2000) -> List[Dict]:
             "search": "*",
             "filter": f"pred_labels/any(l: l eq '{escaped}')",
             "select": "segment_key,text",
-            "orderby": "segment_key asc",
+            "orderby": "video_id asc, segment_id asc",
             "top": min(1000, limit - len(segments)),
             "skip": skip,
         }
@@ -345,19 +345,29 @@ def save_pending_uploads(pending: Dict[str, Any]) -> None:
     bc.upload_blob(json.dumps(pending, ensure_ascii=False), overwrite=True)
 
 
-def save_refinement_reviews(records: List[Dict]) -> None:
-    """Append blind-review answers to labels/refinement_reviews.json."""
+def _append_to_labels_blob(blob_name: str, records: List[Dict]) -> None:
+    """Append records to a JSON list in the labels container, creating it if needed."""
     service = BlobServiceClient(
         account_url=f"https://{AZURE_STORAGE_ACCOUNT}.blob.core.windows.net",
         credential=AZURE_STORAGE_KEY,
     )
-    bc = service.get_blob_client(container=LABELS_CONTAINER, blob="refinement_reviews.json")
+    bc = service.get_blob_client(container=LABELS_CONTAINER, blob=blob_name)
     try:
         existing = json.loads(bc.download_blob().readall())
     except ResourceNotFoundError:
         existing = []
     existing.extend(records)
     bc.upload_blob(json.dumps(existing, ensure_ascii=False), overwrite=True)
+
+
+def save_refinement_reviews(records: List[Dict]) -> None:
+    """Append blind-review answers to labels/refinement_reviews.json."""
+    _append_to_labels_blob("refinement_reviews.json", records)
+
+
+def save_definition_suggestion(record: Dict) -> None:
+    """Append a kept definition suggestion to labels/definition_suggestions.json."""
+    _append_to_labels_blob("definition_suggestions.json", [record])
 
 
 # =============================================================================
