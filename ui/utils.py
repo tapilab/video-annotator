@@ -30,7 +30,7 @@ __all__ = [
     "ms_to_ts", "ms_to_seconds", "detect_url_type", "format_timestamp", "elapsed_since",
     "get_stored_videos", "get_label_counts", "get_segments_with_label", "filter_videos", "delete_video_by_id",
     "generate_video_id", "get_box_audio_url", "fetch_box_audio_bytes",
-    "build_video_link", "get_pending_uploads", "save_pending_uploads", "save_refinement_reviews", "save_definition_suggestion",
+    "build_video_link", "get_pending_uploads", "save_pending_uploads", "load_refinement_reviews", "save_refinement_reviews", "save_definition_suggestion",
 ]
 
 # =============================================================================
@@ -358,6 +358,19 @@ def _append_to_labels_blob(blob_name: str, records: List[Dict]) -> None:
         existing = []
     existing.extend(records)
     bc.upload_blob(json.dumps(existing, ensure_ascii=False), overwrite=True)
+
+
+def load_refinement_reviews() -> List[Dict]:
+    """Return every saved blind-review answer, or [] if none are saved yet."""
+    service = BlobServiceClient(
+        account_url=f"https://{AZURE_STORAGE_ACCOUNT}.blob.core.windows.net",
+        credential=AZURE_STORAGE_KEY,
+    )
+    bc = service.get_blob_client(container=LABELS_CONTAINER, blob="refinement_reviews.json")
+    try:
+        return json.loads(bc.download_blob().readall())
+    except ResourceNotFoundError:
+        return []
 
 
 def save_refinement_reviews(records: List[Dict]) -> None:

@@ -20,7 +20,8 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from utils import (
-    SEARCH_FN_URL, get_label_counts, get_segments_with_label, save_definition_suggestion, save_refinement_reviews,
+    SEARCH_FN_URL, get_label_counts, get_segments_with_label, load_refinement_reviews,
+    save_definition_suggestion, save_refinement_reviews,
 )
 
 load_dotenv()
@@ -32,8 +33,8 @@ BATCH_SIZE = 10  # most segments JudgeSegments accepts per request
 WORKERS = 5
 AGREE_VALUES = {"true", "1", "yes", "y", "x"}
 COPY_RUN = 5  # words in a row shared with an expert sample that count as copied
-TEST_TAGGED = 15
-TEST_UNTAGGED = 15
+TEST_TAGGED = 10
+TEST_UNTAGGED = 10
 COMPARISON_CACHE_HOURS = 24
 
 
@@ -180,22 +181,27 @@ def request_rewrite(label: str, note: str, previous_draft: str) -> str:
     return r.json()["description"]
 
 
-def choose_test_segments(label: str, expert_texts: List[str]) -> List[Dict]:
-    """Random tagged segments (same each round) plus untagged ones from a hybrid search on the label name."""
-    skip = {t.strip() for t in expert_texts}
-    tagged = [s for s in get_segments_with_label(label) if s["text"].strip() and s["text"].strip() not in skip]
-    tagged = random.Random(label).sample(tagged, min(TEST_TAGGED, len(tagged)))
+def choose_test_segments(label: str, skip_texts: List[str], skip_keys: set) -> List[Dict]:
+    """Fresh random tagged segments plus untagged ones from a hybrid search on the label name."""
+    skip = {t.strip() for t in skip_texts}
+
+    def usable(key, text):
+        return text and text not in skip and key not in skip_keys
+
+    tagged = [s for s in get_segments_with_label(label) if usable(s["segment_key"], s["text"].strip())]
+    tagged = random.sample(tagged, min(TEST_TAGGED, len(tagged)))
 
     r = requests.post(
         SEARCH_FN_URL,
-        json={"q": label, "mode": "hybrid", "top": TEST_UNTAGGED + len(skip) + 5, "exclude_labels": [label]},
+        json={"q": label, "mode": "hybrid", "top": min(100, TEST_UNTAGGED + len(skip) + len(skip_keys) + 5),
+              "exclude_labels": [label]},
         timeout=60,
     )
     r.raise_for_status()
     untagged = []
     for hit in r.json().get("hits", []):
         text = (hit.get("text") or "").strip()
-        if text and text not in skip and len(untagged) < TEST_UNTAGGED:
+        if usable(hit["segment_key"], text) and len(untagged) < TEST_UNTAGGED:
             untagged.append({"segment_key": hit["segment_key"], "text": text})
     return [{**s, "tagged": True} for s in tagged] + [{**s, "tagged": False} for s in untagged]
 
@@ -260,6 +266,18 @@ def try_again(label: str) -> None:
 def discard(label: str) -> None:
     cancel_draft(label)
     st.session_state.setdefault("refine_runs", {}).pop(label, None)
+
+
+def verdict(new_wins: int, changed: int) -> str:
+    """Plain-language call on the segments where the two descriptions disagreed."""
+    low, high = wilson_range(new_wins, changed)
+    if low > 0.5:
+        return "The new description is clearly better." if changed >= 10 else \
+            f"Promising, but based on only {changed} segments."
+    if high < 0.5:
+        return "The new description is clearly worse." if changed >= 10 else \
+            f"Looks worse, but based on only {changed} segments."
+    return "No clear winner."
 
 
 def wilson_range(k: int, n: int, z: float = 1.96) -> tuple:
@@ -436,42 +454,48 @@ if draft:
 
         # Testing starts as soon as a description is approved
         if run is None:
-            tests = st.session_state.setdefault("refine_tests", {})
-            if label not in tests:
-                with st.spinner("Preparing the test…"):
-                    try:
-                        tests[label] = choose_test_segments(label, sample_texts)
-                    except Exception as e:
-                        print(f"choose_test_segments failed for {label}: {e}")
-                        st.error("Couldn't prepare the test right now. Please try again in a moment.")
-                        st.button("Try again")
-                        st.stop()
+            used = st.session_state.setdefault("refine_used", {}).setdefault(label, set())
+            with st.spinner("Preparing the test…"):
+                try:
+                    reviewed = {r["segment_key"] for r in load_refinement_reviews() if r.get("label") == label}
+                except Exception as e:
+                    print(f"load_refinement_reviews failed: {e}")
+                    reviewed = set()
+                try:
+                    test = choose_test_segments(label, sample_texts, used | reviewed)
+                except Exception as e:
+                    print(f"choose_test_segments failed for {label}: {e}")
+                    st.error("Couldn't prepare the test right now. Please try again in a moment.")
+                    st.button("Try again")
+                    st.stop()
+            if not test:
+                st.warning("There are no unreviewed segments left to test this label on.")
+                st.stop()
+            used.update(s["segment_key"] for s in test)
             expert_rows = [r for r in rows if r["label"] == label]
             rounds = st.session_state.setdefault("refine_rounds", {})
             rounds[label] = rounds.get(label, 0) + 1
-            runs[label] = {**run_test(label, approved[label], tests[label], expert_rows), "round": rounds[label]}
+            runs[label] = {**run_test(label, approved[label], test, expert_rows), "round": rounds[label]}
             st.rerun()
 
         if run:
             checked = [s for s in run["test"] if s["old"] is not None and s["new"] is not None]
-            changed = [s for s in checked if s["old"] != s["new"]]
             missing = len(run["test"]) - len(checked) + sum(r["old"] is None or r["new"] is None for r in run["expert"])
-            st.write(f"The two descriptions disagree on **{len(changed)} of {len(checked)}** test segments.")
             if missing:
                 st.warning(f"{missing} segments couldn't be checked.")
                 if not run.get("answers") and st.button("Check them again"):
                     runs.pop(label)
                     st.rerun()
 
-            # --- Blind review of the segments where the descriptions disagree ---
+            # --- Blind review of every test segment ---
             answers = run.setdefault("answers", {})
-            queue = sorted(changed, key=lambda s: random.Random(f"{label}|{s['segment_key']}").random())
+            queue = sorted(checked, key=lambda s: random.Random(f"{label}|{s['segment_key']}").random())
             pending = [s for s in queue if s["segment_key"] not in answers]
             if not queue:
-                st.info("Nothing to review: both descriptions gave the same answer on every test segment.")
+                st.info("No test segments could be checked. Try again in a moment.")
             elif pending:
-                st.markdown("**Review the segments where they disagree**")
-                st.caption("Decide whether the label applies. You won't see which description said what.")
+                st.markdown("**Review the test segments**")
+                st.caption("Decide whether the label applies to each one. You won't see what either description said.")
                 st.progress(len(answers) / len(queue), text=f"{len(answers)} of {len(queue)} reviewed")
                 segment = pending[0]
                 with st.container(border=True):
@@ -512,31 +536,28 @@ if draft:
                 st.success(f"All {len(queue)} segments reviewed and saved.")
 
             # --- Results: new vs current description ---
-            if not queue or run.get("saved"):
+            if queue and run.get("saved"):
                 st.markdown(f"### Results · round {run.get('round', 1)}")
-                if queue:
-                    new_right = sum(answers[s["segment_key"]] == s["new"] for s in queue)
-                    low, high = wilson_range(new_right, len(queue))
-                    if low > 0.5:
-                        verdict = "The new description is likely better."
-                    elif high < 0.5:
-                        verdict = "The new description is likely worse."
-                    else:
-                        verdict = "No clear difference yet."
-                    st.markdown(
-                        f"On the **{len(queue)}** test segments where they disagreed, the new description was right "
-                        f"on **{new_right}** and the current one on **{len(queue) - new_right}**. {verdict}"
-                    )
-                    st.caption(f"Likely range for the new description: {round(low * len(queue))} to "
-                               f"{round(high * len(queue))} of {len(queue)}.")
-                    stopped = [s for s in queue if s["old"] and not s["new"]]
-                    started = [s for s in queue if s["new"] and not s["old"]]
+                old_right = sum(answers[s["segment_key"]] == s["old"] for s in queue)
+                new_right = sum(answers[s["segment_key"]] == s["new"] for s in queue)
+                st.markdown(f"**Test segments** ({len(queue)} segments neither you nor the AI saw while writing)")
+                st.markdown(f"Current description: **{old_right} of {len(queue)}** correct · "
+                            f"New description: **{new_right} of {len(queue)}** correct")
+
+                changed = [s for s in queue if s["old"] != s["new"]]
+                if changed:
+                    new_wins = sum(answers[s["segment_key"]] == s["new"] for s in changed)
+                    st.markdown(f"**Where the two descriptions gave different answers** ({len(changed)} segments)")
+                    st.write(f"You agreed with the new description on {new_wins} and the current one on "
+                             f"{len(changed) - new_wins}. {verdict(new_wins, len(changed))}")
+                    stopped = [s for s in changed if s["old"] and not s["new"]]
+                    started = [s for s in changed if s["new"] and not s["old"]]
                     if stopped:
-                        st.write(f"Stopped applying the label on {len(stopped)} segments; you agreed it "
-                                 f"doesn't apply on {sum(not answers[s['segment_key']] for s in stopped)}.")
+                        st.write(f"- It stopped applying the label to {len(stopped)} segments. You agreed with "
+                                 f"{sum(not answers[s['segment_key']] for s in stopped)} of those.")
                     if started:
-                        st.write(f"Started applying the label on {len(started)} segments; you agreed it "
-                                 f"applies on {sum(answers[s['segment_key']] for s in started)}.")
+                        st.write(f"- It started applying the label to {len(started)} segments. You agreed with "
+                                 f"{sum(answers[s['segment_key']] for s in started)} of those.")
                 else:
                     st.write("Both descriptions gave the same answer on every test segment.")
 
@@ -544,22 +565,27 @@ if draft:
                 if expert_checked:
                     old_hits = sum(r["old"] == r["expert_agrees"] for r in expert_checked)
                     new_hits = sum(r["new"] == r["expert_agrees"] for r in expert_checked)
-                    st.write(f"Expert samples: the current description matched the experts on {old_hits} of "
-                             f"{len(expert_checked)}, the new one on {new_hits} of {len(expert_checked)}.")
+                    st.markdown("**The expert samples you based your note on**")
+                    st.write(f"Current description: {old_hits} of {len(expert_checked)} match the experts · "
+                             f"New description: {new_hits} of {len(expert_checked)}")
+                    st.caption("You read these while writing your note, so this only checks that the problems "
+                               "you saw are fixed. It isn't a fair test of the new description.")
 
+                col_keep, col_retry, col_discard = st.columns(3)
                 if run.get("kept"):
-                    st.success("Saved as a suggestion.")
+                    st.success("Suggestion saved. The label's description hasn't been changed.")
                 else:
-                    col_keep, col_retry, col_discard = st.columns(3)
-                    if col_keep.button("Keep as suggestion", type="primary"):
+                    if col_keep.button("Save suggestion", type="primary"):
                         record = {
                             "label": label,
                             "old_description": current["description"],
                             "new_description": run["description"],
                             "note": note.strip(),
                             "round": run.get("round", 1),
-                            "changed": len(queue),
-                            "new_right": sum(answers[s["segment_key"]] == s["new"] for s in queue),
+                            "test_segments": len(queue),
+                            "old_right": old_right,
+                            "new_right": new_right,
+                            "changed": len(changed),
                             "expert_samples": len(expert_checked),
                             "expert_old_matches": sum(r["old"] == r["expert_agrees"] for r in expert_checked),
                             "expert_new_matches": sum(r["new"] == r["expert_agrees"] for r in expert_checked),
@@ -572,7 +598,8 @@ if draft:
                         except Exception as e:
                             print(f"save_definition_suggestion failed: {e}")
                             st.error("Couldn't save the suggestion. Please try again.")
-                    col_retry.button("Try again", on_click=try_again, args=(label,))
-                    col_discard.button("Discard", on_click=discard, args=(label,))
+                    st.caption("Saving records this suggestion for later. It doesn't change the label.")
+                col_retry.button("Try a different description", on_click=try_again, args=(label,))
+                col_discard.button("Discard", on_click=discard, args=(label,))
     elif label in approved:
         st.info("You've changed the description since approving it. Approve again to use the new text.")
