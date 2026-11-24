@@ -14,12 +14,15 @@ import streamlit as st
 import json
 import re
 import hashlib
+import random
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Tuple, List
 from pathlib import Path
 from dotenv import load_dotenv
 from azure.storage.blob import BlobServiceClient
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 
 load_dotenv()
 
@@ -219,30 +222,41 @@ def get_label_counts() -> Dict[str, int]:
 
 
 def get_segments_with_label(label: str, limit: int = 2000) -> List[Dict]:
-    """Return up to limit segments that currently have label, as {segment_key, text}."""
-    if not SEARCH_ENDPOINT or not SEARCH_ADMIN_KEY:
+    """Draw candidates from random windows in up to 20 randomly selected videos."""
+    if not SEARCH_ENDPOINT or not SEARCH_ADMIN_KEY or limit <= 0:
         return []
     url = f"{SEARCH_ENDPOINT}/indexes/{SEARCH_INDEX_NAME}/docs/search?api-version=2024-07-01"
     headers = {"api-key": SEARCH_ADMIN_KEY, "Content-Type": "application/json"}
     escaped = label.replace("'", "''")
-    segments, skip = [], 0
-    while len(segments) < limit:
+    label_filter = f"pred_labels/any(l: l eq '{escaped}') and video_id ne null"
+    r = requests.post(url, headers=headers, json={"search": "*", "filter": label_filter,
+                      "top": 0, "facets": ["video_id,count:0"]}, timeout=30)
+    r.raise_for_status()
+    videos = r.json().get("@search.facets", {}).get("video_id", [])
+    videos = random.sample(videos, min(20, len(videos), limit))
+    if not videos:
+        return []
+    per_video = min(1000, limit // len(videos))
+
+    def fetch(video):
+        video_id = video["value"].replace("'", "''")
+        top = min(per_video, video["count"])
         payload = {
             "search": "*",
-            "filter": f"pred_labels/any(l: l eq '{escaped}')",
-            "select": "segment_key,text",
-            "orderby": "video_id asc, segment_id asc",
-            "top": min(1000, limit - len(segments)),
-            "skip": skip,
+            "filter": f"{label_filter} and video_id eq '{video_id}'",
+            "select": "segment_key,text,video_id",
+            "orderby": "segment_id asc",
+            "top": top,
+            "skip": random.randint(0, min(100000, max(0, video["count"] - top))),
         }
         r = requests.post(url, headers=headers, json=payload, timeout=30)
         r.raise_for_status()
         docs = r.json().get("value", [])
-        segments.extend({"segment_key": d["segment_key"], "text": d.get("text") or ""} for d in docs)
-        if len(docs) < payload["top"]:
-            break
-        skip += len(docs)
-    return segments
+        return [{"segment_key": d["segment_key"], "text": d.get("text") or "", "video_id": d["video_id"]}
+                for d in docs]
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return [segment for batch in pool.map(fetch, videos) for segment in batch]
 
 
 def filter_videos(videos: List[Dict], text: str) -> List[Dict]:
@@ -352,12 +366,19 @@ def _append_to_labels_blob(blob_name: str, records: List[Dict]) -> None:
         credential=AZURE_STORAGE_KEY,
     )
     bc = service.get_blob_client(container=LABELS_CONTAINER, blob=blob_name)
-    try:
-        existing = json.loads(bc.download_blob().readall())
-    except ResourceNotFoundError:
-        existing = []
-    existing.extend(records)
-    bc.upload_blob(json.dumps(existing, ensure_ascii=False), overwrite=True)
+    for attempt in range(5):
+        try:
+            download = bc.download_blob()
+            existing = json.loads(download.readall())
+            condition = {"etag": download.properties.etag, "match_condition": MatchConditions.IfNotModified}
+        except ResourceNotFoundError:
+            existing, condition = [], {}
+        try:
+            bc.upload_blob(json.dumps(existing + records, ensure_ascii=False), overwrite=bool(condition), **condition)
+            return
+        except (ResourceExistsError, ResourceModifiedError):
+            if attempt == 4:
+                raise
 
 
 def load_refinement_reviews() -> List[Dict]:
