@@ -10,6 +10,8 @@ from typing import Dict, List, Optional
 from openai import OpenAI
 from pydantic import BaseModel
 
+from shared.models import DEFAULT_TEXT_MODEL
+
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 10))
 GPT_WORKERS = int(os.environ.get("GPT_WORKERS", 5))
 
@@ -36,8 +38,8 @@ def _format_segments(seg_inputs: List[Dict]) -> str:
     return "\n".join(f"[{s['segment_id']}] {s['text']}" for s in seg_inputs)
 
 
-def _call_gpt(label_def: Dict, seg_inputs: List[Dict], model: str = "gpt-4o-mini") -> List[SegmentDecision]:
-    """Call the model (GPT-4o-mini by default) via proxy to judge one label against a batch of segments."""
+def _call_gpt(label_def: Dict, seg_inputs: List[Dict], model: str = DEFAULT_TEXT_MODEL) -> List[SegmentDecision]:
+    """Call the shared default text model via proxy to judge one label against a batch of segments."""
     client = OpenAI(
         base_url=os.environ["PROXY_BASE_URL"],
         api_key="unused",
@@ -77,7 +79,7 @@ def process_label_batch(
     batch: List[Dict],
     blob_name: str,
     batch_idx: int,
-    model: str = "gpt-4o-mini",
+    model: str = DEFAULT_TEXT_MODEL,
 ) -> Optional[Dict[str, Dict]]:
     """Judge one label against one batch of segments, retrying with backoff.
 

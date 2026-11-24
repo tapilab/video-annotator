@@ -14,8 +14,9 @@ import azure.functions as func
 from azure.storage.blob import BlobServiceClient
 
 from shared.gpt_labeling import BATCH_SIZE, process_label_batch
+from shared.models import DEFAULT_TEXT_MODEL
 
-MODEL = os.environ.get("JUDGE_MODEL", "gpt-5-mini")
+MODEL = os.environ.get("JUDGE_MODEL", DEFAULT_TEXT_MODEL)
 
 
 def _read_label_library() -> Dict[str, Any]:

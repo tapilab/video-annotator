@@ -23,6 +23,7 @@ from azure.storage.blob import BlobServiceClient
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from shared.gpt_labeling import BATCH_SIZE, GPT_WORKERS, process_label_batch
+from shared.models import DEFAULT_TEXT_MODEL
 
 
 def _load_settings() -> None:
@@ -62,7 +63,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Re-judge a label sample review workbook with another model.")
     parser.add_argument("input", help="review workbook (Segment Text, Label, Reasoning, Agree?, Comments)")
     parser.add_argument("output", help="workbook to write")
-    parser.add_argument("--model", default="gpt-5-mini", help="model name sent to the proxy (default: gpt-5-mini)")
+    parser.add_argument("--model", default=DEFAULT_TEXT_MODEL,
+                        help=f"model name sent to the proxy (default: {DEFAULT_TEXT_MODEL})")
     parser.add_argument("--dry-run", action="store_true", help="check labels and count calls only, no GPT calls")
     args = parser.parse_args()
 
@@ -119,7 +121,7 @@ def main() -> None:
     out_wb = openpyxl.Workbook()
     out = out_wb.active
     out.title = src.title
-    headers = ["Segment Text", "Label", "4o-mini Reasoning", f"{args.model} Applies?",
+    headers = ["Segment Text", "Label", "Original Reasoning", f"{args.model} Applies?",
                f"{args.model} Reasoning", "Agree?", "Comments"]
     widths = [70, 22, 60, 16, 60, 18, 42]
     for col, (name, width) in enumerate(zip(headers, widths), 1):
