@@ -3,3 +3,4 @@ requests>=2.31.0
 python-dotenv>=1.0.0
 plotly==5.24.1
 azure-storage-blob
+openpyxl>=3.1.0

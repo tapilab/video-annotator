@@ -25,6 +25,8 @@ Create `ui/.env` (do not commit):
 SEARCH_FN_URL=https://<your-function-app>.azurewebsites.net/api/SearchSegments?code=...
 MANAGE_LABELS_URL=https://<your-function-app>.azurewebsites.net/api/ManageLabels?code=...
 EVAL_LABELS_URL=https://<your-function-app>.azurewebsites.net/api/EvalLabels?code=...
+JUDGE_SEGMENTS_URL=https://<your-function-app>.azurewebsites.net/api/JudgeSegments?code=...
+REWRITE_DEFINITION_URL=https://<your-function-app>.azurewebsites.net/api/RewriteDefinition?code=...
 STAGE_MEDIA_URL=https://<your-function-app>.azurewebsites.net/api/StageMedia?code=...
 TRANSCRIBE_URL=https://<your-function-app>.azurewebsites.net/api/TranscribeHttp?code=...
 EMBED_INDEX_URL=https://<your-function-app>.azurewebsites.net/api/EmbedAndIndex?code=...
@@ -41,6 +43,32 @@ python -m streamlit run ui_search.py
 ```
 
 Open the URL Streamlit prints (usually [http://localhost:8501](http://localhost:8501)).
+
+---
+
+## Definition refinement
+
+Select a label and explain what needs to change. **Generate three definitions** creates three editable
+alternatives while keeping the label name and examples. **Test all three definitions** compares the
+current definition and all three candidates on the same fresh passages. Review each passage once;
+the model predictions remain hidden until the reviews are complete.
+
+The results show the original accuracy followed by three candidate cards in a row. Each card contains
+the tested definition, accuracy, relative percent improvement over the original, percentage-point gain,
+and tagged/untagged accuracy. Relative improvement is undefined when the original accuracy is zero;
+the percentage-point gain is still shown. Choose a candidate and use **Save selected suggestion** to record it with all four
+comparison scores. Saving a suggestion does not update the live label. Generating a new set starts a
+fresh round; retrying missing checks preserves the current passages and completed answers.
+
+Deploy the updated `RewriteDefinition` function before using this UI: it must return a `descriptions`
+array containing three distinct definitions. The function also returns the first candidate in the
+legacy `description` field for older clients. `JudgeSegments` continues to judge one definition per request.
+
+Offline regression tests, from the repository root with both backend and UI requirements installed:
+
+```bash
+python -m unittest discover -s tests -p 'test_refinement_*.py'
+```
 
 ---
 
@@ -86,6 +114,8 @@ az containerapp update \
     SEARCH_FN_URL="https://<your-function-app>.azurewebsites.net/api/SearchSegments?code=..." \
     MANAGE_LABELS_URL="https://<your-function-app>.azurewebsites.net/api/ManageLabels?code=..." \
     EVAL_LABELS_URL="https://<your-function-app>.azurewebsites.net/api/EvalLabels?code=..." \
+    JUDGE_SEGMENTS_URL="https://<your-function-app>.azurewebsites.net/api/JudgeSegments?code=..." \
+    REWRITE_DEFINITION_URL="https://<your-function-app>.azurewebsites.net/api/RewriteDefinition?code=..." \
     STAGE_MEDIA_URL="https://<your-function-app>.azurewebsites.net/api/StageMedia?code=..." \
     TRANSCRIBE_URL="https://<your-function-app>.azurewebsites.net/api/TranscribeHttp?code=..." \
     EMBED_INDEX_URL="https://<your-function-app>.azurewebsites.net/api/EmbedAndIndex?code=..." \
