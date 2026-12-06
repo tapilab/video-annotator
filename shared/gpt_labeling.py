@@ -14,6 +14,7 @@ from shared.models import DEFAULT_TEXT_MODEL
 
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 10))
 GPT_WORKERS = int(os.environ.get("GPT_WORKERS", 5))
+GPT_TIMEOUT = float(os.environ.get("GPT_TIMEOUT", 45))  # seconds per call; process_label_batch retries
 
 
 class SegmentDecision(BaseModel):
@@ -39,11 +40,13 @@ def _format_segments(seg_inputs: List[Dict]) -> str:
 
 
 def _call_gpt(label_def: Dict, seg_inputs: List[Dict], model: str = DEFAULT_TEXT_MODEL) -> List[SegmentDecision]:
-    """Call the shared default text model via proxy to judge one label against a batch of segments."""
+    """Call the model (shared text model by default) via proxy to judge one label against a batch of segments."""
     client = OpenAI(
         base_url=os.environ["PROXY_BASE_URL"],
         api_key="unused",
         default_headers={"x-functions-key": os.environ["FUNCTION_HOST_KEY"]},
+        timeout=GPT_TIMEOUT,
+        max_retries=0,
     )
 
     system_prompt = (

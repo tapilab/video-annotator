@@ -31,6 +31,20 @@ class RefinementWriterTests(unittest.TestCase):
             self.assertIsNone(writer._call_writer("prompt"))
             self.assertEqual(client.return_value.responses.parse.call_count, 3)
 
+    def test_writer_retries_when_a_candidate_repeats_a_previous_draft(self):
+        responses = [
+            SimpleNamespace(output_parsed=writer.Drafts(descriptions=values))
+            for values in (["OLD  DRAFT", "two", "three"], ["one", "two", "three"])
+        ]
+        with patch.dict(writer.os.environ, {"PROXY_BASE_URL": "mock", "FUNCTION_HOST_KEY": "mock",
+                                           "REWRITE_MODEL": "different-model"}), \
+                patch.object(writer, "OpenAI") as client, patch.object(writer.time, "sleep"):
+            parse = client.return_value.responses.parse
+            parse.side_effect = responses
+            self.assertEqual(writer._call_writer("prompt", [" Old draft "]), ["one", "two", "three"])
+            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(parse.call_args.kwargs["model"], "gpt-5-mini")
+
     def test_api_returns_three_definitions_without_forwarding_expert_rows(self):
         request = func.HttpRequest(method="POST", url="http://test", body=json.dumps({
             "label_name": "label", "note": "Clarify the boundary", "previous_drafts": ["A", "B", "C"],
@@ -45,6 +59,7 @@ class RefinementWriterTests(unittest.TestCase):
         self.assertEqual(json.loads(response.get_body()), {"descriptions": ["one", "two", "three"],
                                                           "description": "one"})
         prompt = call.call_args.args[0]
+        self.assertEqual(call.call_args.args[1], ["A", "B", "C"])
         self.assertIn("1. A\n2. B\n3. C", prompt)
         self.assertIn("Other definition", prompt)
         self.assertNotIn("PRIVATE EXPERT PASSAGE", prompt)

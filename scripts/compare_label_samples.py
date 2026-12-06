@@ -1,11 +1,12 @@
 """
-scripts/compare_label_samples.py - Re-judge a label sample review workbook with another model and score agreement with the experts
+scripts/compare_label_samples.py - Re-judge a label sample review workbook with a text model and score expert agreement
 
 Settings come from local.settings.json.
 
 Usage:
-  python scripts/compare_label_samples.py IN.xlsx OUT.xlsx --dry-run   # check labels only, no GPT calls
-  python scripts/compare_label_samples.py IN.xlsx OUT.xlsx             # run gpt-5-mini and write OUT.xlsx
+  python scripts/compare_label_samples.py IN.xlsx OUT.xlsx --dry-run              # check labels only, no GPT calls
+  python scripts/compare_label_samples.py IN.xlsx OUT.xlsx                        # run the default model, write OUT.xlsx
+  python scripts/compare_label_samples.py IN.xlsx OUT.xlsx --model gpt-4o-mini    # run another model
 """
 
 import argparse
@@ -60,15 +61,15 @@ def _read_label_defs() -> Dict[str, Dict]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Re-judge a label sample review workbook with another model.")
-    parser.add_argument("input", help="review workbook (Segment Text, Label, Reasoning, Agree?, Comments)")
+    parser = argparse.ArgumentParser(description="Re-judge a label sample review workbook with a text model.")
+    parser.add_argument("input", help="review workbook (Segment Text, Label, Reasoning, Agree, Comments)")
     parser.add_argument("output", help="workbook to write")
-    parser.add_argument("--model", default=DEFAULT_TEXT_MODEL,
-                        help=f"model name sent to the proxy (default: {DEFAULT_TEXT_MODEL})")
+    parser.add_argument("--model", help=f"model name sent to the proxy (default: TEXT_MODEL or {DEFAULT_TEXT_MODEL})")
     parser.add_argument("--dry-run", action="store_true", help="check labels and count calls only, no GPT calls")
     args = parser.parse_args()
 
     _load_settings()
+    args.model = args.model or os.environ.get("TEXT_MODEL") or DEFAULT_TEXT_MODEL
     src_wb = openpyxl.load_workbook(args.input)
     src = src_wb.active
     rows = [list(r) for r in src.iter_rows(min_row=2, values_only=True) if r[0]]
@@ -122,7 +123,7 @@ def main() -> None:
     out = out_wb.active
     out.title = src.title
     headers = ["Segment Text", "Label", "Original Reasoning", f"{args.model} Applies?",
-               f"{args.model} Reasoning", "Agree?", "Comments"]
+               f"{args.model} Reasoning", "Agree", "Comments"]
     widths = [70, 22, 60, 16, 60, 18, 42]
     for col, (name, width) in enumerate(zip(headers, widths), 1):
         cell = out.cell(row=1, column=col, value=name)

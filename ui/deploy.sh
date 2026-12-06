@@ -1,3 +1,8 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+
 RG="video-annotator-robot"
 APP="video-annotator-ui"
 

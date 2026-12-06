@@ -53,7 +53,7 @@ class RefinementStorageTests(unittest.TestCase):
                 with patch.object(utils, "BlobServiceClient") as service:
                     service.return_value.get_blob_client.return_value = blob
                     with ThreadPoolExecutor(max_workers=2) as pool:
-                        jobs = [pool.submit(utils._append_to_labels_blob, "reviews.json", [{"reviewer": name}])
+                        jobs = [pool.submit(utils.save_refinement_reviews, [{"reviewer": name}])
                                 for name in ("A", "B")]
                         for job in jobs:
                             job.result(timeout=5)
@@ -65,7 +65,7 @@ class RefinementStorageTests(unittest.TestCase):
             blob.download_blob.return_value.readall.return_value = "[]"
             blob.upload_blob.side_effect = ResourceModifiedError()
             with self.assertRaises(ResourceModifiedError):
-                utils.save_definition_suggestion({"label": "example"})
+                utils.save_refinement_reviews([{"label": "example"}])
             self.assertEqual(blob.upload_blob.call_count, 5)
 
     def test_storage_errors_are_not_retried_as_conflicts(self):

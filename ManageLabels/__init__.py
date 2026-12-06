@@ -21,12 +21,16 @@ import os
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import azure.functions as func
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient
 
+from shared.label_revision import label_revision
 from shared.labeling_queue import count_done, enqueue_labeling_job
+from shared.models import DEFAULT_TEXT_MODEL
 
 
 def _blob_service() -> BlobServiceClient:
@@ -38,34 +42,35 @@ def _blob_service() -> BlobServiceClient:
     )
 
 
-def _read_label_json() -> Dict[str, Any]:
+def _read_label_json() -> Tuple[Dict[str, Any], Optional[str]]:
     try:
         service = _blob_service()
         container = os.environ.get("LABELS_CONTAINER", "labels")
         bc = service.get_blob_client(container=container, blob="label_library.json")
-        data = bc.download_blob().readall()
-        return json.loads(data)
-    except Exception:
-        # Return empty library if not found
+        download = bc.download_blob()
+        return json.loads(download.readall()), download.properties.etag
+    except ResourceNotFoundError:
         return {
             "labels": [],
             "last_updated": datetime.now(timezone.utc).isoformat()
-        }
+        }, None
 
 
-def _write_label_json(library: Dict[str, Any]) -> str:
+def _write_label_json(library: Dict[str, Any], etag: Optional[str]) -> None:
     service = _blob_service()
     container = os.environ.get("LABELS_CONTAINER", "labels")
 
-    # Create container if needed
-    try:
-        service.get_container_client(container).create_container()
-    except Exception:
-        pass
+    condition = {}
+    if etag is None:
+        try:
+            service.get_container_client(container).create_container()
+        except ResourceExistsError:
+            pass
+    else:
+        condition = {"etag": etag, "match_condition": MatchConditions.IfNotModified}
 
     bc = service.get_blob_client(container=container, blob="label_library.json")
-    bc.upload_blob(json.dumps(library, ensure_ascii=False, indent=2), overwrite=True)
-    return f"{container}/label_library.json"
+    bc.upload_blob(json.dumps(library, ensure_ascii=False, indent=2), overwrite=bool(condition), **condition)
 
 
 def _read_labeling_status() -> Optional[Dict]:
@@ -104,11 +109,15 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         method = req.method.upper()
 
         if method == "GET":
-            library = _read_label_json()
+            library, _ = _read_label_json()
             # Filter to active labels only (unless query param says otherwise)
             include_inactive = req.params.get("include_inactive", "false").lower() == "true"
             if not include_inactive:
                 library["labels"] = [l for l in library["labels"] if l.get("is_active", True)]
+
+            library["labels"] = [{**label, "revision": label_revision(label)}
+                                 for label in library.get("labels", [])]
+            library["text_model"] = DEFAULT_TEXT_MODEL
 
             status = _read_labeling_status()
             if status:
@@ -125,7 +134,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             body = req.get_json()
         except Exception:
             body = {}
-        library = _read_label_json()
+        library, etag = _read_label_json()
 
         # POST: Add new label
         if method == "POST":
@@ -161,7 +170,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
 
             library["labels"].append(new_label)
             library["last_updated"] = now
-            _write_label_json(library)
+            _write_label_json(library, etag)
             threading.Thread(target=_start_labeling_job, args=(library,), daemon=True).start()
 
             return func.HttpResponse(
@@ -186,6 +195,15 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                     json.dumps({"error": f"Label '{label_id}' not found"}),
                     mimetype="application/json",
                     status_code=404,
+                )
+
+            if "expected_label_revision" in body and (
+                not label.get("is_active", True) or body["expected_label_revision"] != label_revision(label)
+            ):
+                return func.HttpResponse(
+                    json.dumps({"error": "The label changed. Review the latest definition before overwriting it."}),
+                    mimetype="application/json",
+                    status_code=409,
                 )
 
             # Update fields
@@ -218,7 +236,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             label["applied"] = False
             label["updated_at"] = datetime.now(timezone.utc).isoformat()
             library["last_updated"] = label["updated_at"]
-            _write_label_json(library)
+            _write_label_json(library, etag)
             threading.Thread(target=_start_labeling_job, args=(library,), daemon=True).start()
 
             return func.HttpResponse(
@@ -252,7 +270,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 removed.append(label["name"])
             label["updated_at"] = datetime.now(timezone.utc).isoformat()
             library["last_updated"] = label["updated_at"]
-            _write_label_json(library)
+            _write_label_json(library, etag)
             threading.Thread(target=_start_labeling_job, args=(library,), daemon=True).start()
 
             return func.HttpResponse(
@@ -281,7 +299,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                         removed.append(name)
 
             library["last_updated"] = now
-            _write_label_json(library)
+            _write_label_json(library, etag)
             threading.Thread(target=_start_labeling_job, args=(library,), daemon=True).start()
 
             return func.HttpResponse(
@@ -297,6 +315,12 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 status_code=405,
             )
 
+    except (ResourceExistsError, ResourceModifiedError):
+        return func.HttpResponse(
+            json.dumps({"error": "The label library changed. Refresh and try again."}),
+            mimetype="application/json",
+            status_code=409,
+        )
     except Exception as e:
         return func.HttpResponse(
             json.dumps({"error": str(e)}),

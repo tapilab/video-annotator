@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 
 from utils import (
     SEARCH_FN_URL, get_label_counts, get_segments_with_label, load_refinement_reviews,
-    save_definition_suggestion, save_refinement_reviews,
+    save_refinement_reviews,
 )
 
 load_dotenv()
@@ -37,11 +37,15 @@ TEST_TAGGED = 10
 TEST_UNTAGGED = 10
 COMPARISON_CACHE_HOURS = 24
 VERSION_NAMES = {"current": "Current definition", **{f"candidate_{i}": f"Candidate {i}" for i in range(1, 4)}}
+LABEL_DECISION_BADGES = {
+    True: ":green-badge[:material/check: Applies]",
+    False: ":gray-badge[:material/remove: No label]",
+}
 
 
 @st.cache_resource(show_spinner=False)
 def comparison_cache() -> Dict:
-    """Server-wide {file + descriptions hash: (saved_at, rows)}, so re-uploading skips the AI calls."""
+    """Cache completed comparisons by file content, label revisions, and judge model."""
     return {}
 
 
@@ -51,14 +55,18 @@ def cached_label_counts() -> Dict[str, int]:
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def cached_labels() -> Dict[str, Dict]:
-    """Return {name: label} for active labels, or {} if the label service didn't respond."""
+def cached_label_catalog() -> Dict:
+    """Return the active labels and the text model reported by the backend."""
     try:
         r = requests.get(MANAGE_LABELS_URL, timeout=30)
         r.raise_for_status()
-        return {l["name"]: l for l in r.json().get("labels", [])}
+        data = r.json()
+        labels = {label["name"]: label for label in data["labels"]}
+        if not data["text_model"] or any(not label.get("revision") for label in labels.values()):
+            raise ValueError("The label service did not return revision and model metadata.")
+        return {"labels": labels, "text_model": data["text_model"]}
     except Exception as e:
-        print(f"Label lookup failed: {e}")
+        print(f"Label lookup failed: {type(e).__name__}")
         return {}
 
 
@@ -89,21 +97,12 @@ def copied_phrases(draft: str, texts: List[str]) -> List[str]:
     return spans
 
 
-def new_specifics(draft: str, known_text: str) -> List[str]:
-    """Capitalized words (not starting a sentence) and numbers in the draft that known_text doesn't have."""
-    known = set(_words(known_text))
-    found = []
-    for sentence in re.split(r"(?<=[.!?])\s+", draft or ""):
-        for word in re.findall(r"[A-Za-z0-9']+", sentence)[1:]:
-            if (word[0].isupper() or word.isdigit()) and word.lower() not in known and word not in found:
-                found.append(word)
-    return found
-
-
 def read_expert_file(file) -> List[Dict]:
     """Return expert rows from an uploaded .csv or .xlsx file."""
+    file.seek(0)
     df = pd.read_csv(file) if file.name.lower().endswith(".csv") else pd.read_excel(file)
-    missing = [c for c in ("Segment Text", "Label", "Agree?") if c not in df.columns]
+    agree_column = next((name for name in ("Agree", "agree", "Agree?") if name in df.columns), "Agree")
+    missing = [c for c in ("Segment Text", "Label", agree_column) if c not in df.columns]
     if missing:
         raise ValueError(f"The file is missing these columns: {', '.join(missing)}")
     rows = []
@@ -114,7 +113,7 @@ def read_expert_file(file) -> List[Dict]:
         rows.append({
             "text": str(text).strip(),
             "label": str(label).strip(),
-            "expert_agrees": str(r["Agree?"]).strip().lower() in AGREE_VALUES,  # blank means disagree
+            "expert_agrees": str(r[agree_column]).strip().lower() in AGREE_VALUES,  # blank means disagree
             "comment": None if pd.isna(comment) else str(comment),
             "model_applies": None,
             "model_reasoning": None,
@@ -123,36 +122,53 @@ def read_expert_file(file) -> List[Dict]:
     return rows
 
 
-def judge_batch(label: str, rows: List[Dict], idxs: List[int]) -> requests.Response:
-    segments = [{"segment_id": str(i), "text": rows[i]["text"]} for i in idxs]
-    return requests.post(JUDGE_SEGMENTS_URL, json={"label_name": label, "segments": segments}, timeout=180)
+def judge_items(label: str, description: str | None, items: List[tuple], revision: str, model: str) -> requests.Response:
+    body = {
+        "label_name": label,
+        "expected_label_revision": revision,
+        "expected_model": model,
+        "segments": [{"segment_id": item_id, "text": text} for item_id, text in items],
+    }
+    if description is not None:
+        body["description"] = description
+    return requests.post(JUDGE_SEGMENTS_URL, json=body, timeout=240)
 
 
-def run_comparison(rows: List[Dict]) -> None:
+def run_comparison(rows: List[Dict], revisions: Dict[str, str], model: str) -> None:
     """Judge every row against its own label, updating rows in place, with a progress bar."""
     by_label: Dict[str, List[int]] = {}
     for i, r in enumerate(rows):
-        by_label.setdefault(r["label"], []).append(i)
+        label = r["label"]
+        if label in revisions:
+            by_label.setdefault(label, []).append(i)
+        else:
+            r["status"] = "unknown_label"
     tasks = [(label, idxs[s:s + BATCH_SIZE]) for label, idxs in by_label.items()
              for s in range(0, len(idxs), BATCH_SIZE)]
 
     progress = st.progress(0.0, text="Checking samples…")
     with ThreadPoolExecutor(max_workers=WORKERS) as executor:
-        futures = {executor.submit(judge_batch, label, rows, idxs): (label, idxs) for label, idxs in tasks}
+        futures = {
+            executor.submit(judge_items, label, None, [(str(i), rows[i]["text"]) for i in idxs],
+                            revisions[label], model): (label, idxs)
+            for label, idxs in tasks
+        }
         for n, future in enumerate(as_completed(futures), 1):
             label, idxs = futures[future]
             results, status = {}, None
             try:
                 resp = future.result()
-                if resp.status_code == 404:
+                if resp.status_code == 409:
+                    status = "inputs_changed"
+                elif resp.status_code == 404:
                     status = "unknown_label"
                 elif resp.status_code >= 400:
-                    print(f"JudgeSegments failed for {label}: {resp.status_code} {resp.text[:300]}")
+                    print(f"JudgeSegments failed for {label}: HTTP {resp.status_code}")
                     status = "failed"
                 else:
                     results = resp.json().get("results", {})
             except Exception as e:
-                print(f"JudgeSegments request failed for {label}: {e}")
+                print(f"JudgeSegments request failed for {label}: {type(e).__name__}")
                 status = "failed"
             for i in idxs:
                 decision = results.get(str(i))
@@ -180,13 +196,13 @@ def request_rewrite(label: str, note: str, previous_drafts: List[str]) -> List[s
         r = requests.post(
             REWRITE_DEFINITION_URL,
             json={"label_name": label, "note": note, "previous_drafts": previous_drafts},
-            timeout=180,
+            timeout=240,
         )
     except Exception as e:
-        print(f"RewriteDefinition request failed: {e}")
+        print(f"RewriteDefinition request failed: {type(e).__name__}")
         raise RuntimeError("Couldn't reach the rewriting service. Please try again in a moment.")
     if r.status_code >= 400:
-        print(f"RewriteDefinition failed: {r.status_code} {r.text[:300]}")
+        print(f"RewriteDefinition failed: HTTP {r.status_code}")
         raise RuntimeError("Couldn't write three definitions. Please try again.")
     try:
         return validate_candidates(r.json()["descriptions"])
@@ -249,24 +265,23 @@ def choose_test_segments(label: str, skip_texts: List[str], skip_keys: set) -> L
     return [{**s, "tagged": True} for s in tagged] + [{**s, "tagged": False} for s in untagged]
 
 
-def judge_items(label: str, description, items: List[tuple]) -> requests.Response:
-    body = {"label_name": label, "segments": [{"segment_id": item_id, "text": text} for item_id, text in items]}
-    if description:
-        body["description"] = description
-    return requests.post(JUDGE_SEGMENTS_URL, json=body, timeout=180)
+def new_test_run(inputs: Dict, old_description: str, test: List[Dict], expert_rows: List[Dict]) -> Dict:
+    return {
+        "id": uuid4().hex,
+        "inputs": inputs,
+        "descriptions": {
+            "current": old_description,
+            **{f"candidate_{i}": d for i, d in enumerate(inputs["candidates"], 1)},
+        },
+        "test": [{**s, "decisions": dict.fromkeys(VERSION_NAMES)} for s in test],
+        "expert": [{"text": r["text"], "expert_agrees": r["expert_agrees"],
+                    "decisions": dict.fromkeys(VERSION_NAMES)} for r in expert_rows],
+    }
 
 
-def run_test(label: str, descriptions: List[str], test: List[Dict], expert_rows: List[Dict],
-             run=None, old_description=None) -> Dict:
+def run_test(label: str, run: Dict) -> None:
     """Judge missing decisions, preserving the sample, successful decisions, and review answers on retry."""
-    if run is None:
-        candidates = validate_candidates(descriptions)
-        run = {"id": uuid4().hex,
-               "descriptions": {"current": old_description,
-                                **{f"candidate_{i}": d for i, d in enumerate(candidates, 1)}},
-               "test": [{**s, "decisions": dict.fromkeys(VERSION_NAMES)} for s in test],
-               "expert": [{"text": r["text"], "expert_agrees": r["expert_agrees"],
-                           "decisions": dict.fromkeys(VERSION_NAMES)} for r in expert_rows]}
+    inputs = run["inputs"]
     records = {f"{group}-{i}": row for group in ("test", "expert") for i, row in enumerate(run[group])}
     tasks = []
     for version, desc in run["descriptions"].items():
@@ -274,25 +289,29 @@ def run_test(label: str, descriptions: List[str], test: List[Dict], expert_rows:
         tasks.extend((version, desc, items[s:s + BATCH_SIZE]) for s in range(0, len(items), BATCH_SIZE))
     progress = st.progress(0.0, text="Testing…")
     with ThreadPoolExecutor(max_workers=WORKERS) as executor:
-        futures = {executor.submit(judge_items, label, desc, batch): (version, batch) for version, desc, batch in tasks}
+        futures = {
+            executor.submit(judge_items, label, desc, batch, inputs["label_revision"], inputs["judge_model"]):
+                (version, batch)
+            for version, desc, batch in tasks
+        }
         for n, future in enumerate(as_completed(futures), 1):
             version, batch = futures[future]
             results = {}
             try:
                 resp = future.result()
-                if resp.status_code < 400:
+                if resp.status_code == 409:
+                    run["inputs_changed"] = True
+                elif resp.status_code < 400:
                     results = resp.json().get("results", {})
                 else:
-                    print(f"JudgeSegments test batch failed for {label}: {resp.status_code} {resp.text[:300]}")
+                    print(f"JudgeSegments test batch failed for {label}: HTTP {resp.status_code}")
             except Exception as e:
-                print(f"JudgeSegments test request failed for {label}: {e}")
+                print(f"JudgeSegments test request failed for {label}: {type(e).__name__}")
             for item_id, _ in batch:
                 decision = results.get(item_id)
                 records[item_id]["decisions"][version] = None if decision is None else bool(decision["applied"])
             progress.progress(n / len(tasks), text=f"Testing… {n}/{len(tasks)}")
     progress.empty()
-
-    return run
 
 
 def cancel_draft(label: str) -> None:
@@ -315,21 +334,10 @@ def checked(row: Dict) -> bool:
     return all(row["decisions"].get(version) is not None for version in VERSION_NAMES)
 
 
-def test_scores(test: List[Dict], answers: Dict, version: str) -> Dict:
-    scores = {}
-    for name, tagged in (("tagged", True), ("untagged", False)):
-        group = [s for s in test if s["tagged"] == tagged]
-        correct = sum(answers[s["segment_key"]] == s["decisions"][version] for s in group)
-        scores[name] = {"segments": len(group),
-                        "correct": correct, "accuracy_percent": 100 * correct / len(group) if group else None,
-                        "videos": len({s["video_id"] for s in group if s.get("video_id")})}
-    return scores
-
-
 def comparison_summary(run: Dict) -> Dict:
     """Score every definition against the same complete set of human answers."""
     answers = run.get("answers", {})
-    if any(not checked(s) for s in run["test"] + run["expert"]) or \
+    if run.get("inputs_changed") or any(not checked(s) for s in run["test"] + run["expert"]) or \
             any(s["segment_key"] not in answers for s in run["test"]):
         raise ValueError("Complete all model checks and passage reviews before comparing definitions.")
     results = {}
@@ -342,8 +350,7 @@ def comparison_summary(run: Dict) -> Dict:
             "test_segments": len(run["test"]),
             "correct": correct,
             "accuracy_percent": 100 * correct / len(run["test"]) if run["test"] else None,
-            "scores_by_group": test_scores(run["test"], answers, version),
-            "changed": len(changed), "wins": wins, "losses": len(changed) - wins,
+            "wins": wins, "losses": len(changed) - wins,
             "expert_samples": len(run["expert"]),
             "expert_matches": expert_matches,
             "expert_accuracy_percent": 100 * expert_matches / len(run["expert"]) if run["expert"] else None,
@@ -351,9 +358,9 @@ def comparison_summary(run: Dict) -> Dict:
     original = results["current"]["accuracy_percent"]
     for result in results.values():
         accuracy = result["accuracy_percent"]
-        gain = accuracy - original if accuracy is not None and original is not None else None
-        result["improvement_percentage_points"] = gain
-        result["relative_improvement_percent"] = 100 * gain / original if original and gain is not None else None
+        result["improvement_percentage_points"] = (
+            accuracy - original if accuracy is not None and original is not None else None
+        )
     return results
 
 
@@ -366,42 +373,91 @@ def review_records(label: str, run: Dict) -> List[Dict]:
              "reviewed_at": datetime.now(timezone.utc).isoformat()} for s in run["test"]]
 
 
-def suggestion_record(label: str, run: Dict, version: str) -> Dict:
-    if version not in VERSION_NAMES or version == "current":
-        raise ValueError("Choose one of the three candidates to save.")
-    comparison = comparison_summary(run)
-    result, baseline = comparison[version], comparison["current"]
-    return {"schema_version": 2, "run_id": run["id"], "label": label, "candidate_id": version,
-            "old_description": run["descriptions"]["current"], "new_description": run["descriptions"][version],
-            "descriptions": run["descriptions"], "comparison": comparison, "note": run["note"],
-            "round": run["round"], "test_segments": result["test_segments"],
-            "old_right": baseline["correct"], "new_right": result["correct"], "changed": result["changed"],
-            "old_accuracy_percent": baseline["accuracy_percent"], "new_accuracy_percent": result["accuracy_percent"],
-            "relative_improvement_percent": result["relative_improvement_percent"],
-            "improvement_percentage_points": result["improvement_percentage_points"],
-            "scores_by_group": result["scores_by_group"], "expert_samples": result["expert_samples"],
-            "expert_old_matches": baseline["expert_matches"], "expert_new_matches": result["expert_matches"],
-            "created_at": datetime.now(timezone.utc).isoformat()}
+def overwrite_definition(label: str, label_id: str, run: Dict, proposal: str) -> None:
+    try:
+        response = requests.put(MANAGE_LABELS_URL, json={
+            "label_id": label_id,
+            "description": proposal,
+            "expected_label_revision": run["inputs"]["label_revision"],
+        }, timeout=60)
+        if response.status_code in (404, 409):
+            run.pop("overwrite_candidate", None)
+            cached_label_catalog.clear()
+            st.session_state.refine_overwrite_conflict = True
+            return
+        response.raise_for_status()
+    except requests.RequestException:
+        run["overwrite_error"] = "Couldn't confirm the definition update. Please try again."
+        return
+
+    cancel_draft(label)
+    cached_label_catalog.clear()
+    st.session_state.refine_applied_label = label
 
 
 st.title(APP_TITLE, anchor=False)
 st.subheader("Definition Refinement")
+if applied_label := st.session_state.get("refine_applied_label"):
+    st.success(f"Updated the live definition for “{applied_label}”. Re-labeling runs in the background.")
+if st.session_state.pop("refine_overwrite_conflict", False):
+    st.warning("The label library changed before the overwrite. Review the latest definition before trying again.")
 st.markdown(
-    "Upload the expert annotations to see how often the AI's labels agree with the experts, "
-    "for each label, worst first. Select rows to see their samples."
+    "Upload expert reviews to see how often the AI agrees with the experts for each label. "
+    "Select a label in the results to see its reviewed passages and refine its definition."
 )
+
+with st.expander("How to format your spreadsheet", expanded=not applied_label):
+    st.markdown(
+        """Save your reviews as `.csv` or `.xlsx`. Use the exact headers below in the first row.
+For Excel, put the table on the first worksheet. Use one row per passage and label pair.
+
+- **`Segment Text`** (required) — The transcript passage the expert reviewed.
+- **`Label`** (required) — The exact label name from the Label Library.
+- **`Agree`** (required) — Enter `Yes` if the expert thinks the label applies to the passage or `No` if it doesn't.
+  A blank counts as `No`, so remove any rows the expert hasn't reviewed.
+- **`Comments`** (optional) — The expert's explanation or notes.
+
+**Example spreadsheet**
+
+| Segment Text | Label | Agree | Comments |
+| --- | --- | --- | --- |
+| The monthly plan costs 20 dollars. | Pricing | Yes | States the price of a plan. |
+| The app supports dark mode. | Pricing | No | Describes a feature. |
+"""
+    )
 
 if not JUDGE_SEGMENTS_URL:
     st.error("JUDGE_SEGMENTS_URL must be configured in .env")
     st.stop()
 
 uploaded = st.file_uploader(
-    "Expert annotations (.csv or .xlsx with Segment Text, Label, Agree?, and optional Comments)",
+    "Upload expert reviews (.csv or .xlsx)",
     type=["csv", "xlsx"],
 )
-if uploaded and uploaded.file_id != st.session_state.get("refine_file_id"):
-    descriptions = sorted((name, l.get("description", "")) for name, l in cached_labels().items())
-    cache_key = hashlib.sha256(uploaded.getvalue() + json.dumps(descriptions).encode()).hexdigest()
+file_changed = uploaded is not None and uploaded.file_id != st.session_state.get("refine_file_id")
+if applied_label:
+    if uploaded is None:
+        st.stop()
+    if not file_changed and not st.button("Recheck expert reviews", key="refine_recheck_after_overwrite"):
+        st.stop()
+    st.session_state.pop("refine_applied_label")
+
+catalog = {}
+if uploaded:
+    catalog = cached_label_catalog()
+    if not catalog:
+        cached_label_catalog.clear()
+        st.error("Couldn't load the label settings. Check the label service and try again.")
+        st.button("Reload labels")
+        st.stop()
+    file_hash = st.session_state.get("refine_file_hash")
+    if file_changed or file_hash is None:
+        file_hash = hashlib.sha256(uploaded.getvalue()).hexdigest()
+    revisions = {name: label["revision"] for name, label in catalog["labels"].items()}
+    cache_key = hashlib.sha256(json.dumps([file_hash, revisions, catalog["text_model"]],
+                                          sort_keys=True).encode()).hexdigest()
+
+if uploaded and (file_changed or cache_key != st.session_state.get("refine_comparison_key")):
     cached = comparison_cache().get(cache_key)
     if cached and time.time() - cached[0] < COMPARISON_CACHE_HOURS * 3600:
         new_rows = copy.deepcopy(cached[1])
@@ -418,11 +474,18 @@ if uploaded and uploaded.file_id != st.session_state.get("refine_file_id"):
         if not new_rows:
             st.error("The file has no rows with both segment text and a label.")
             st.stop()
-        run_comparison(new_rows)
+        run_comparison(new_rows, revisions, catalog["text_model"])
+        if any(r["status"] == "inputs_changed" for r in new_rows):
+            cached_label_catalog.clear()
+            st.warning("The label settings changed during the expert comparison. Run the comparison again.")
+            st.button("Recheck expert samples")
+            st.stop()
         if not any(r["status"] == "failed" for r in new_rows):
             comparison_cache()[cache_key] = (time.time(), copy.deepcopy(new_rows))
     st.session_state.refine_rows = new_rows
     st.session_state.refine_file_id = uploaded.file_id
+    st.session_state.refine_file_hash = file_hash
+    st.session_state.refine_comparison_key = cache_key
 
 rows: List[Dict] = st.session_state.get("refine_rows") or []
 if not rows:
@@ -463,49 +526,45 @@ event = st.dataframe(
     hide_index=True,
     width="stretch",
     on_select="rerun",
-    selection_mode="multi-row",
+    selection_mode="single-row",
     key="refine_table",
     column_config={
         "Agreement": st.column_config.NumberColumn(format="%.0f%%"),
         "Segments tagged": st.column_config.NumberColumn(help="Segments in the index that currently have this label"),
     },
 )
-selected = table.iloc[event["selection"]["rows"]]["Label"].tolist()
-st.session_state.refine_selected = selected
+selected_rows = event["selection"]["rows"]
+if not selected_rows:
+    st.caption("Select a label in the table to refine its description.")
+    st.stop()
+label = table.at[selected_rows[0], "Label"]
 
-# --- Samples for the selected labels ---
-for label in selected:
-    with st.expander(f"{label} — samples", expanded=True):
-        for r in (r for r in rows if r["label"] == label and r["model_applies"] is not None):
-            col_expert, col_ai = st.columns(2)
-            with col_expert:
-                st.markdown("**Expert review**")
-                st.write("This label applies." if r["expert_agrees"] else "This label does not apply.")
-            with col_ai:
-                st.markdown("**AI using the current description**")
-                st.write("This label applies." if r["model_applies"] else "This label does not apply.")
-            st.caption("The AI and expert agree." if r["model_applies"] == r["expert_agrees"]
-                       else "The AI and expert disagree.")
+samples = sorted(
+    (r for r in judged if r["label"] == label),
+    key=lambda r: r["expert_agrees"] == r["model_applies"],
+)
+with st.expander(f"{label} — samples", expanded=True):
+    for r in samples:
+        expert, model = r["expert_agrees"], r["model_applies"]
+        with st.container(border=True):
+            with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+                st.markdown(f"**Expert** {LABEL_DECISION_BADGES[expert]}", width="content")
+                st.markdown(f"**AI** {LABEL_DECISION_BADGES[model]}", width="content")
             st.write(r["text"])
             if r["model_reasoning"]:
                 st.caption(f"AI reasoning: {r['model_reasoning']}")
             if r["comment"]:
                 st.caption(f"Expert comment: {r['comment']}")
-            st.divider()
 
-# --- Rewrite one selected label's description ---
-st.subheader("Refine a label", anchor=False)
-if not selected:
-    st.caption("Select a label in the table to refine its description.")
-    st.stop()
+st.subheader(f"Refine {label}", anchor=False)
 if not REWRITE_DEFINITION_URL or not MANAGE_LABELS_URL:
     st.error("REWRITE_DEFINITION_URL and MANAGE_LABELS_URL must be configured in .env")
     st.stop()
 
-label = st.selectbox("Label to refine", selected, key="refine_label")
-current = cached_labels().get(label)
+catalog = catalog or cached_label_catalog()
+current = catalog.get("labels", {}).get(label)
 if not current:
-    cached_labels.clear()
+    cached_label_catalog.clear()
     st.warning("Couldn't find this label in the label library. Please try again in a moment.")
     st.stop()
 drafts = st.session_state.setdefault("refine_candidates", {})
@@ -526,9 +585,10 @@ note = st.text_area(
     placeholder="e.g., Too broad: it catches general criticism of doctors, not distrust of expert consensus.",
 )
 if st.button("Generate new definitions" if candidates else "Generate definitions",
-             type="primary", disabled=not note.strip()):
+             key="refine_generate_definitions", type="primary", disabled=not note.strip()):
     previous = [st.session_state.get(f"refine_candidate_edit_{label}_{i}", d)
                 for i, d in enumerate(candidates or [], 1)]
+    previous = list(dict.fromkeys([*previous, *(candidates or [])]))
     with st.spinner("Writing alternative definitions…"):
         try:
             generated = request_rewrite(label, note.strip(), previous)
@@ -555,11 +615,8 @@ for i, (column, description) in enumerate(zip(st.columns(3), candidates), 1):
         text = st.text_area(f"Candidate {i}", key=edit_key, height=240)
         edited.append(text.strip())
         copied = copied_phrases(text, sample_texts)
-        specifics = new_specifics(text, " ".join([label, current["description"], *examples]))
         if copied:
             st.warning("Shares wording with expert samples: " + "; ".join(f"“{c}”" for c in copied))
-        if specifics:
-            st.warning("New names or numbers: " + ", ".join(specifics))
 
 validation_error = None
 try:
@@ -568,16 +625,29 @@ except ValueError as e:
     validation_error = str(e)
     st.info(validation_error)
 col_test, col_cancel = st.columns(2)
-if col_test.button("Test all definitions", type="primary", disabled=bool(validation_error)):
-    approved[label] = edited.copy()
+inputs = {
+    "expert_file_hash": st.session_state.get("refine_file_hash"),
+    "label_revision": current["revision"],
+    "judge_model": catalog["text_model"],
+    "candidates": edited,
+}
+run = runs.get(label)
+if col_test.button("Test all definitions", key="refine_test_definitions", type="primary",
+                   disabled=bool(validation_error), on_click=cached_label_catalog.clear):
+    approved[label] = inputs
+    if run and run.get("inputs_changed"):
+        runs.pop(label)
+        run = None
 col_cancel.button("Discard drafts", on_click=cancel_draft, args=(label,))
-if validation_error or approved.get(label) != edited:
+if run and run.get("inputs_changed"):
+    st.warning("The label settings changed during testing. Select Test all definitions to start a fresh round.")
+    st.stop()
+if validation_error or approved.get(label) != inputs:
     if label in approved:
-        st.info("The candidates have changed. Test all three again to compare the updated definitions.")
+        st.info("The expert file, label settings, or candidates changed. Select Test all definitions to start a fresh round.")
     st.stop()
 
-run = runs.get(label)
-if run and [run["descriptions"][f"candidate_{i}"] for i in range(1, 4)] != approved[label]:
+if run and run.get("inputs") != inputs:
     run = None
 if run is None:
     used = st.session_state.setdefault("refine_used_keys", set())
@@ -588,7 +658,7 @@ if run is None:
             skip_texts = exposed_texts | {r["text"].strip() for r in reviews}
             test = choose_test_segments(label, skip_texts, used | reviewed)
         except Exception as e:
-            print(f"Preparing refinement test failed for {label}: {e}")
+            print(f"Preparing refinement test failed for {label}: {type(e).__name__}")
             st.error("Couldn't prepare the test right now. Please try again in a moment.")
             st.button("Try again")
             st.stop()
@@ -599,17 +669,22 @@ if run is None:
     expert_rows = [r for r in rows if r["label"] == label]
     rounds = st.session_state.setdefault("refine_rounds", {})
     rounds[label] = rounds.get(label, 0) + 1
-    runs[label] = {**run_test(label, approved[label], test, expert_rows,
-                             old_description=current["description"]),
-                   "round": rounds[label], "note": note.strip()}
+    run = new_test_run(inputs, current["description"], test, expert_rows)
+    run["round"] = rounds[label]
+    runs[label] = run
+    run_test(label, run)
+    if run.get("inputs_changed"):
+        cached_label_catalog.clear()
     st.rerun()
 
 complete = [s for s in run["test"] if checked(s)]
 missing = sum(not checked(s) for s in run["test"] + run["expert"])
 if missing:
     st.warning(f"{missing} passages still need model checks before all four definitions can be compared.")
-    if st.button("Retry missing checks"):
-        run_test(label, [], [], [], run=run)
+    if st.button("Retry missing checks", key="refine_retry_checks"):
+        run_test(label, run)
+        if run.get("inputs_changed"):
+            cached_label_catalog.clear()
         st.rerun()
 
 # One blind human decision per passage scores every definition.
@@ -673,19 +748,13 @@ for version, column in zip(list(VERSION_NAMES)[1:], st.columns(3)):
             st.markdown(f"**{VERSION_NAMES[version]}**")
             st.write(run["descriptions"][version])
             result = comparison[version]
-            st.metric("Accuracy", f"{result['accuracy_percent']:.1f}%")
+            gain = result["improvement_percentage_points"]
+            points = f"{gain:+.1f}".removesuffix(".0") if gain else "0"
+            st.metric("Accuracy", f"{result['accuracy_percent']:.1f}%", delta=f"{points} percentage points",
+                      delta_color="normal" if gain else "off", delta_arrow="auto" if gain else "off",
+                      help="Percentage-point change from the original accuracy.")
             st.caption(f"{result['correct']} of {result['test_segments']} test passages correct")
-            improvement = result["relative_improvement_percent"]
-            st.metric("Relative improvement over original",
-                      f"{improvement:+.1f}%" if improvement is not None else "—",
-                      delta=f"{result['improvement_percentage_points']:+.1f} percentage points",
-                      help="Relative improvement = (candidate accuracy − original accuracy) / original accuracy × 100.")
-            if improvement is None:
-                st.caption("Relative improvement is undefined because the original accuracy is 0%.")
-            for group, title in (("tagged", "Already tagged"), ("untagged", "Untagged search matches")):
-                score = result["scores_by_group"][group]
-                st.caption(f"{title}: {score['accuracy_percent']:.1f}% ({score['correct']}/{score['segments']})"
-                           if score["segments"] else f"{title}: no test passages")
+            st.caption(f"{result['wins']} passages fixed · {result['losses']} regressed")
 
 st.caption("All four definitions used the same passages and your same review answers. "
            "The sample balances videos among tagged passages and the top 100 untagged search matches. "
@@ -700,22 +769,45 @@ if run["expert"]:
         st.caption("These samples informed your note, so this checks that the original problems are addressed. "
                    "Use the unseen test passages above to compare the candidates.")
 
-if run.get("kept"):
-    st.success(f"{VERSION_NAMES[run['kept']]} saved as a suggestion. The live label hasn't been changed.")
+pending_candidate = run.get("overwrite_candidate")
+choice = st.radio("Candidate to apply", options=list(VERSION_NAMES)[1:], index=None,
+                  format_func=VERSION_NAMES.get, key=f"refine_choice_{run['id']}", disabled=bool(pending_candidate))
+if not pending_candidate:
+    st.button("Apply selected definition", type="primary", key="refine_apply_definition", disabled=choice is None,
+              on_click=run.update, kwargs={"overwrite_candidate": choice})
 else:
-    choice = st.radio("Which definition would you like to save as a suggestion?",
-                      options=list(VERSION_NAMES)[1:], index=None,
-                      format_func=VERSION_NAMES.get, key=f"refine_choice_{run['id']}")
-    if st.button("Save selected suggestion", type="primary", disabled=choice is None):
-        try:
-            save_definition_suggestion(suggestion_record(label, run, choice))
-            run["kept"] = choice
-            st.rerun()
-        except Exception as e:
-            print(f"save_definition_suggestion failed: {e}")
-            st.error("Couldn't save the suggestion. Please try again.")
-    st.caption("Saving records your chosen definition and all four comparison scores for later. "
-               "It does not change the live label.")
-col_retry, col_discard = st.columns(2)
-col_retry.button("Revise candidates", on_click=try_again, args=(label,))
-col_discard.button("Discard", on_click=discard, args=(label,))
+    proposal = run["descriptions"][pending_candidate]
+    label_id = current.get("label_id")
+    with st.container(border=True):
+        st.markdown(f"**Overwrite the live definition for “{label}”?**")
+        before, after = st.columns(2)
+        with before:
+            st.markdown("**Current definition**")
+            st.write(run["descriptions"]["current"])
+        with after:
+            st.markdown("**Proposed definition**")
+            st.write(proposal)
+        st.caption("Overwriting starts re-labeling with the proposed definition.")
+        if not label_id:
+            st.error("The label service did not return an ID for this label.")
+        if error := run.pop("overwrite_error", None):
+            st.error(error)
+        confirm, cancel = st.columns(2)
+        cancel.button("Cancel", key="refine_cancel_overwrite", on_click=run.pop, args=("overwrite_candidate", None))
+        confirm.button("Overwrite definition", type="primary", key="refine_confirm_overwrite",
+                       disabled=not label_id, on_click=overwrite_definition, args=(label, label_id, run, proposal))
+
+if run.get("confirm_revision"):
+    with st.container(border=True):
+        st.markdown("**Revise candidates?**")
+        st.caption("This closes the current comparison and returns you to editing your candidates. "
+                   "Test them again to start a fresh round.")
+        confirm, cancel = st.columns(2)
+        confirm.button("Start revising", type="primary", key="refine_confirm_revision",
+                       on_click=try_again, args=(label,))
+        cancel.button("Cancel", key="refine_cancel_revision", on_click=run.update, kwargs={"confirm_revision": False})
+else:
+    col_retry, col_discard = st.columns(2)
+    col_retry.button("Revise candidates", key="refine_revise_candidates",
+                     on_click=run.update, kwargs={"confirm_revision": True})
+    col_discard.button("Discard", on_click=discard, args=(label,))

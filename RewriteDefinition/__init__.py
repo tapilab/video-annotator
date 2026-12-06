@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import azure.functions as func
 from azure.storage.blob import BlobServiceClient
@@ -18,8 +18,6 @@ from openai import OpenAI
 from pydantic import BaseModel
 
 from shared.models import DEFAULT_TEXT_MODEL
-
-MODEL = os.environ.get("REWRITE_MODEL", DEFAULT_TEXT_MODEL)
 
 SYSTEM_PROMPT = (
     "You rewrite the description of one content label. An AI uses the description to decide, one label at a "
@@ -32,6 +30,7 @@ SYSTEM_PROMPT = (
     "- Keep it about as long as the current description, and never more than twice as long.\n"
     "- Do not contradict the label's examples; they stay as they are.\n"
     "- Keep the label distinct from the other labels listed; where they are close, say what separates them.\n"
+    "- Avoid repeating any previous drafts included in the prompt.\n"
     "- Return the three descriptions in the descriptions array."
 )
 
@@ -66,24 +65,27 @@ def _build_prompt(label: Dict, others: list, note: str, previous_drafts: List[st
     return prompt
 
 
-def _call_writer(prompt: str) -> Optional[List[str]]:
+def _call_writer(prompt: str, previous_drafts: Sequence[str] = ()) -> Optional[List[str]]:
+    previous = {" ".join(d.split()).casefold() for d in previous_drafts}
     client = OpenAI(
         base_url=os.environ["PROXY_BASE_URL"],
         api_key="unused",
         default_headers={"x-functions-key": os.environ["FUNCTION_HOST_KEY"]},
+        timeout=60,  # seconds per call; the loop below retries
+        max_retries=0,
     )
     for attempt in range(3):
         try:
             resp = client.responses.parse(
-                model=MODEL,
+                model=DEFAULT_TEXT_MODEL,
                 input=[{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
                 text_format=Drafts,
             )
             descriptions = [d.strip() for d in resp.output_parsed.descriptions]
             normalized = {" ".join(d.split()).casefold() for d in descriptions if d}
-            if len(descriptions) == 3 and len(normalized) == 3:
+            if len(descriptions) == 3 and len(normalized) == 3 and normalized.isdisjoint(previous):
                 return descriptions
-            raise ValueError("expected three distinct, nonempty descriptions")
+            raise ValueError("expected three distinct, nonempty descriptions that do not repeat previous drafts")
         except Exception as e:
             logging.warning(f"RewriteDefinition attempt {attempt + 1} failed: {e}")
             if attempt < 2:
@@ -123,7 +125,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         return _error(f"Label '{label_name}' not found or inactive.", 404)
     others = [l for l in active if l["name"] != label_name]
 
-    descriptions = _call_writer(_build_prompt(label, others, note, previous_drafts))
+    descriptions = _call_writer(_build_prompt(label, others, note, previous_drafts), previous_drafts)
     if descriptions is None:
         return _error("Couldn't write three distinct descriptions. Please try again.", 502)
 

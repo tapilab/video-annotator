@@ -15,7 +15,7 @@ The app supports an end-to-end workflow:
 - **Segment-level indexing**: Transcripts are split and indexed for granular retrieval.
 - **Custom label taxonomy**: Teams define their own analytic labels without code changes.
 - **LLM-assisted annotation**: Labels are evaluated against video segments with confidence and rationale fields.
-- **Shared text model**: Labeling, evaluation, definition refinement, and the sample-comparison script default to `gpt-5-mini`, configured in `shared/models.py`.
+- **Shared text model**: Labeling, evaluation, definition refinement, and the sample-comparison script default to `gpt-5-mini`, set in `shared/models.py`. Set the `TEXT_MODEL` app setting to use another model everywhere, or pass `--model` to the script.
 - **Evidence-first retrieval**: Search results include passage text, timestamps, source links, and predicted labels.
 
 ## Repository overview

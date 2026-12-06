@@ -28,8 +28,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import requests
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceModifiedError
 from azure.storage.blob import BlobServiceClient
 from azure.storage.queue import QueueClient
+
+from shared.label_revision import label_revision
 
 SEARCH_API_VERSION = "2024-05-01-preview"
 
@@ -43,7 +47,7 @@ def _blob_service() -> BlobServiceClient:
     )
 
 
-def _claim_run(status_bc, label_names: List[str], strip_names: List[str], total: int, scope: str) -> Optional[str]:
+def _claim_run(status_bc, label_defs: List[Dict], strip_names: List[str], total: int, scope: str) -> Optional[str]:
     """Atomically check no run is in progress, and if so, claim one.
 
     Returns the new round's id (caller should enqueue messages stamped with
@@ -81,7 +85,9 @@ def _claim_run(status_bc, label_names: List[str], strip_names: List[str], total:
             "total": total,
             "completed": 0,
             "started_at": datetime.now(timezone.utc).isoformat(),
-            "label_names": label_names,
+            "label_names": [definition["name"] for definition in label_defs],
+            "label_revisions": {definition["name"]: definition["revision"]
+                                for definition in label_defs if "revision" in definition},
             "strip_names": strip_names,
             "scope": scope,
         }
@@ -103,8 +109,7 @@ def _start_round(label_defs: List[Dict], strip_names: List[str], blob_names: Lis
     labels_container = os.environ.get("LABELS_CONTAINER", "labels")
     status_bc = service.get_blob_client(container=labels_container, blob="labeling_status.json")
 
-    label_names = [d["name"] for d in label_defs]
-    round_id = _claim_run(status_bc, label_names, strip_names, total, scope)
+    round_id = _claim_run(status_bc, label_defs, strip_names, total, scope)
     if round_id is None:
         return False  # a run is already in progress; picked up automatically when it finishes
 
@@ -149,7 +154,8 @@ def enqueue_labeling_job(library: Dict[str, Any]) -> None:
     if not unapplied_labels and not removed_label_names:
         return
 
-    label_defs = [{"name": l["name"], "description": l["description"], "examples": l.get("examples", [])} for l in unapplied_labels]
+    label_defs = [{"name": l["name"], "description": l["description"], "examples": l.get("examples", []),
+                   "revision": label_revision(l)} for l in unapplied_labels]
     strip_names = list({l["name"] for l in unapplied_labels} | removed_label_names)
 
     service = _blob_service()
@@ -247,6 +253,36 @@ def _failed_labels(service: BlobServiceClient, labels_container: str, round_id: 
     return failed
 
 
+def _finish_library_round(label_bc, status: Dict, failed_labels: set) -> Dict:
+    revisions = status.get("label_revisions")
+    applied_names = set(status.get("label_names", []))
+    stripped_names = set(status.get("strip_names", []))
+    started_at = status.get("started_at")
+    for attempt in range(5):
+        download = label_bc.download_blob()
+        library = json.loads(download.readall())
+        for label in library.get("labels", []):
+            name = label["name"]
+            if name not in applied_names or not label.get("is_active", True):
+                continue
+            if revisions is not None:
+                if revisions.get(name) != label_revision(label):
+                    continue
+            # A run started before revision tracking can still be in flight.
+            elif started_at and (label.get("updated_at") or "") > started_at:
+                continue
+            label["applied"] = True
+            label["incomplete"] = name in failed_labels
+        library["removed_labels"] = [name for name in library.get("removed_labels", []) if name not in stripped_names]
+        try:
+            label_bc.upload_blob(json.dumps(library, ensure_ascii=False, indent=2), overwrite=True,
+                                 etag=download.properties.etag, match_condition=MatchConditions.IfNotModified)
+            return library
+        except ResourceModifiedError:
+            if attempt == 4:
+                raise
+
+
 def try_finish_round(labels_container: str, round_id: str) -> None:
     service = _blob_service()
     status_bc = service.get_blob_client(container=labels_container, blob="labeling_status.json")
@@ -277,22 +313,16 @@ def try_finish_round(labels_container: str, round_id: str) -> None:
         if status.get("round_id") != round_id or status.get("status") != "running":
             return 
 
+        label_bc = service.get_blob_client(container=labels_container, blob="label_library.json")
+        if status.get("scope", "library") == "library":
+            library = _finish_library_round(label_bc, status, failed_labels)
+        else:
+            library = json.loads(label_bc.download_blob().readall())
+
         status["status"] = "complete"
         status["completed"] = status["total"]
         status["failed_labels"] = sorted(failed_labels)
         status_bc.upload_blob(json.dumps(status, ensure_ascii=False), overwrite=True, lease=lease)
-
-        label_bc = service.get_blob_client(container=labels_container, blob="label_library.json")
-        library = json.loads(label_bc.download_blob().readall())
-        if status.get("scope", "library") == "library":
-            applied_names = set(status.get("label_names", []))
-            stripped_names = set(status.get("strip_names", []))
-            for l in library.get("labels", []):
-                if l["name"] in applied_names:
-                    l["applied"] = True
-                    l["incomplete"] = l["name"] in failed_labels
-            library["removed_labels"] = [n for n in library.get("removed_labels", []) if n not in stripped_names]
-            label_bc.upload_blob(json.dumps(library, ensure_ascii=False, indent=2), overwrite=True)
     finally:
         try:
             lease.release()

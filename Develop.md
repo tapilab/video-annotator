@@ -4,26 +4,14 @@ https://chatgpt.com/branch/6973dc57-4a90-832e-9103-be33a040d25a/19c73e1b-4573-43
 To run locally
 func start
 
-To publish to Azure:
+## Publish the Azure Functions app
 
-`func azure functionapp publish video-annotator-function`
+From the repository root, publish with Azure Functions Core Tools. It uses
+`.funcignore` to exclude the UI directory and local settings from the upload.
 
-faster, if requirements.txt didn't change:
-
-`func azure functionapp publish video-annotator-function --no-build`
-
-(If it's the first time deploying a specific function, be sure to do the full, slow install. )
-
-
-if for some reason this doesn't work, we try:
-
-zip -r app.zip . \
-  -x "local.settings.json" ".venv/*" "__pycache__/*" "*.pyc" ".git/*" ".DS_Store"
-
-az functionapp deployment source config-zip \
-  --resource-group video-annotator-robot \
-  --name video-annotator-function \
-  --src app.zip
+```bash
+func azure functionapp publish video-annotator-function
+```
 
 # logs
 

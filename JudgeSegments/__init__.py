@@ -2,8 +2,10 @@
 JudgeSegments - Judge one batch of segments against one label
 
 Input: POST {"label_name": "...", "description": "<optional replacement>",
+             "expected_label_revision": "<optional>", "expected_model": "<optional>",
              "segments": [{"segment_id": "...", "text": "..."}, ...]}  (at most BATCH_SIZE segments)
 Output: {"results": {segment_id: {"applied": bool, "rationale": str}}}
+Returns 409 if an expected revision or model has changed.
 """
 
 import json
@@ -14,9 +16,8 @@ import azure.functions as func
 from azure.storage.blob import BlobServiceClient
 
 from shared.gpt_labeling import BATCH_SIZE, process_label_batch
+from shared.label_revision import label_revision
 from shared.models import DEFAULT_TEXT_MODEL
-
-MODEL = os.environ.get("JUDGE_MODEL", DEFAULT_TEXT_MODEL)
 
 
 def _read_label_library() -> Dict[str, Any]:
@@ -39,6 +40,13 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
     except ValueError:
         return _error("Request body must be JSON.", 400)
 
+    if not isinstance(body, dict):
+        return _error("Request body must be a JSON object.", 400)
+    expected_revision = body.get("expected_label_revision")
+    expected_model = body.get("expected_model")
+    if expected_model is not None and expected_model != DEFAULT_TEXT_MODEL:
+        return _error("The judging model changed. Start a fresh comparison.", 409)
+
     label_name = (body.get("label_name") or "").strip()
     segments = [
         {"segment_id": str(s.get("segment_id")), "text": s.get("text") or ""}
@@ -58,6 +66,8 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         (l for l in library.get("labels", []) if l["name"] == label_name and l.get("is_active", True)),
         None,
     )
+    if expected_revision is not None and (label is None or label_revision(label) != expected_revision):
+        return _error("The label changed. Start a fresh comparison.", 409)
     if not label:
         return _error(f"Label '{label_name}' not found or inactive.", 404)
 
@@ -67,7 +77,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         "description": (body.get("description") or label["description"]).strip(),
         "examples": label.get("examples", []),
     }
-    results = process_label_batch(label_def, segments, "JudgeSegments", 0, MODEL)
+    results = process_label_batch(label_def, segments, "JudgeSegments", 0)
     if results is None:
         return _error("The AI call failed after retries. Please try again.", 502)
 
