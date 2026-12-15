@@ -421,8 +421,8 @@ For Excel, put the table on the first worksheet. Use one row per passage and lab
 
 | Segment Text | Label | Agree | Comments |
 | --- | --- | --- | --- |
-| The monthly plan costs 20 dollars. | Pricing | Yes | States the price of a plan. |
-| The app supports dark mode. | Pricing | No | Describes a feature. |
+| Try to get seven to nine hours of sleep and keep the same bedtime every night. | Sleep advice | Yes | Gives practical sleep guidance. |
+| The clinic is open Monday through Friday from nine to five. | Sleep advice | No | Only gives opening hours. |
 """
     )
 

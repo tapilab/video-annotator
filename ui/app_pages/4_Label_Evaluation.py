@@ -41,6 +41,7 @@ if not uploaded:
     st.stop()
 
 try:
+    uploaded.seek(0)
     df = pd.read_csv(uploaded)
 except Exception as e:
     st.error(f"Could not parse CSV: {e}")
@@ -86,6 +87,13 @@ with st.spinner(f"Running GPT on {len(test_cases)} rows..."):
 rows = result.get("rows", [])
 metrics = result.get("metrics", {})
 unknown_labels = result.get("unknown_labels", [])
+failed_labels = result.get("failed_labels", [])
+
+if failed_labels:
+    st.warning(
+        f"Evaluation was incomplete for {', '.join(failed_labels)}. "
+        "Missing predictions can affect the scores below. Try a smaller CSV if the request timed out."
+    )
 
 if unknown_labels:
     st.warning(

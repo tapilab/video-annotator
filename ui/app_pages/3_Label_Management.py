@@ -84,8 +84,9 @@ def call_relabel_api(payload: dict) -> dict:
 library = get_label_library()
 labels = library.get("labels", []) if isinstance(library, dict) else []
 _pending = any(not l.get("applied", True) for l in labels)
-_status = library.get("labeling_status")
-if _status and _status.get("status") == "running":
+_status = library.get("labeling_status") or {}
+_running = _status.get("status") == "running" and not _status.get("stalled")
+if _running:
     _completed = _status.get("completed", 0)
     _total = _status.get("total", 0)
     _current_round_names = set(_status.get("label_names", []))
@@ -95,14 +96,41 @@ if _status and _status.get("status") == "running":
         _msg += f" {len(_queued)} label{'s' if len(_queued) != 1 else ''} in queue."
     _msg += " Refresh to check status."
     st.warning(_msg)
-elif _pending:
-    st.warning("Labeling in progress — search results will update once complete. Refresh to check status.")
+else:
+    _unfinished = [l for l in labels if l.get("incomplete") and l.get("applied", True)]
+    _retryable = [l for l in _unfinished if "missing_checks" in l]
+    _older = [l["name"] for l in _unfinished if "missing_checks" not in l]
+    _videos = _status.get("targeted_retries", {})
+    if _videos:
+        st.warning(f"Labeling is incomplete for {len(_videos)} video(s). "
+                   "Saved answers will be reused for unchanged labels and transcripts.")
+    if _retryable:
+        _checks = sum(l["missing_checks"] for l in _retryable)
+        st.warning(
+            f"Labeling didn't finish for: {', '.join(l['name'] for l in _retryable)}. "
+            + (f"{_checks:,} segment checks are missing." if _checks else "Some results still need to be indexed.")
+        )
+    if _pending:
+        _waiting = [l["name"] for l in labels if not l.get("applied", True)]
+        st.warning(f"Waiting to be labeled: {', '.join(_waiting)}. If you just made a change, refresh in a moment.")
+    if _retryable or _pending or _videos:
+        if _videos and (_retryable or _pending):
+            st.caption("Library labels run first. Refresh afterward to retry any remaining videos.")
+        if st.button("Retry missing labels" if _retryable or _videos else "Start labeling", type="primary"):
+            result = call_labels_api("POST", {"only_missing": True, "retry_round": _status.get("round_id", "")})
+            if result:
+                (st.success if result.get("started") else st.info)(result["message"])
+    if _older:
+        st.warning(
+            f"Some results may be missing from an earlier run for: {', '.join(_older)}. To redo a label on every "
+            "video, open the Edit Label tab and click Update."
+        )
 
-_incomplete = [l["name"] for l in labels if l.get("incomplete")]
-if _incomplete:
+_unindexed = _status.get("unindexed_segments")
+if _unindexed and not _running:
     st.warning(
-        f"Some AI calls failed for: {', '.join(_incomplete)}. Results for these labels may be missing "
-        "on some videos. To retry a label, open the Edit Label tab and click Update."
+        f"{sum(_unindexed.values())} segments in {len(_unindexed)} videos aren't in search, so they couldn't be "
+        f"labeled: {', '.join(name.removesuffix('.json') for name in _unindexed)}."
     )
 
 # --- Re-run all labels ---
@@ -119,7 +147,7 @@ with st.expander("Re-run all labels"):
         with col_confirm:
             if st.button("Yes, re-run all labels", type="primary", use_container_width=True):
                 st.session_state['confirm_rerun_labels'] = False
-                result = call_labels_api("PATCH")
+                result = call_labels_api("PATCH", {"rerun_all": True})
                 if result:
                     st.success(result.get("message", "Re-labeling queued."))
                 st.rerun()

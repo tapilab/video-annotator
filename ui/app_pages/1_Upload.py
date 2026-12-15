@@ -138,7 +138,7 @@ source_type = st.radio(
 media_url = None
 video_id = None
 file_bytes = None
-csv_df = None
+valid_urls = []
 detected_source_type = "unknown"
 uploaded_filename = None
 
@@ -204,6 +204,7 @@ elif source_type == "📁 Batch CSV Upload":
 
     if csv_file:
         try:
+            csv_file.seek(0)
             try:
                 csv_df = pd.read_csv(csv_file)
             except Exception:
@@ -256,9 +257,8 @@ elif source_type == "📁 Batch CSV Upload":
             col2.metric("✅ Valid", len(valid_urls))
             col3.metric("❌ Invalid", len(invalid_urls))
 
-            st.session_state["batch_urls"] = valid_urls
-
         except Exception as e:
+            valid_urls = []
             st.error(f"Error reading CSV: {e}")
 
 # ---------------------------------------------------------------------------
@@ -270,11 +270,11 @@ if source_type == "File Upload":
 elif source_type == "Upload from URL":
     can_process = bool(media_url) and azure_configured
 elif source_type == "📁 Batch CSV Upload":
-    can_process = bool(st.session_state.get("batch_urls")) and azure_configured
+    can_process = bool(valid_urls) and azure_configured
 
 button_text = "🚀 Submit for Transcription"
 if source_type == "📁 Batch CSV Upload":
-    count = len(st.session_state.get("batch_urls", []))
+    count = len(valid_urls)
     button_text = f"🚀 Submit {count} Videos for Transcription"
 
 # ===========================================================================
@@ -286,7 +286,7 @@ if st.button(button_text, type="primary", disabled=not can_process):
     # BATCH
     # -----------------------------------------------------------------------
     if source_type == "📁 Batch CSV Upload":
-        urls = st.session_state.get("batch_urls", [])
+        urls = valid_urls
 
         results = []
         with st.spinner(f"Submitting {len(urls)} videos..."):

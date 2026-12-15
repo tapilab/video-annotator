@@ -28,7 +28,7 @@ RELABEL_VIDEOS_URL = os.environ.get("RELABEL_VIDEOS_URL", "")
 
 @st.dialog("Re-label video")
 def confirm_relabel_dialog(vid: str):
-    st.write(f"Re-run every active label against **{vid}**?")
+    st.write(f"Resume unfinished labels for **{vid}**? If there are none, this runs every active label again.")
     col1, col2 = st.columns(2)
     with col1:
         if st.button("Confirm", type="primary", use_container_width=True):
