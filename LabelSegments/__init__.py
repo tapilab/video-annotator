@@ -4,13 +4,13 @@ LabelSegments - Queue-triggered Azure Function for AI-powered segment labeling
 Triggered by a queue message (one per video) written by ManageLabels.
 The GPT call logic lives in shared/gpt_labeling.py
 so EvalLabels can use exactly the same code.
-Each invocation processes one video's segments against every label in
-label_defs, one label at a time: for each label, segments are chunked into
-small batches and GPT judges just that one label against that one batch.
-Results for all labels are accumulated in memory and written to the search
-index once per video, after every label has been processed.
-When a video finishes it records a progress marker, including any labels whose
-AI calls still failed after retries (those keep their old results on that video).
+Each invocation processes one video. Each parallel GPT call judges one
+label against a small batch of segments that still need answers.
+Answers are saved to blob storage as they arrive, and written to the search
+index once per video, after every label has been processed. If anything is
+missing, the queue delivers the video again and only the gaps are asked for.
+When a video finishes it records a progress marker, including any labels still
+missing answers (those segments keep their old results).
 The last video to finish marks that run's labels as applied, flags labels with
 failures as incomplete, and starts the next run if any are pending.
 
@@ -40,25 +40,30 @@ Environment Variables:
 import json
 import logging
 import os
+import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Set
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import Any, Dict, List, Set, Tuple
 
 import azure.functions as func
 import requests
+from azure.core.exceptions import ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient
+from openai import BadRequestError
 
-from shared.gpt_labeling import BATCH_SIZE, GPT_WORKERS, process_label_batch
+from shared.gpt_labeling import BATCH_SIZE, GPT_WORKERS, judge_label_batch
 from shared.label_overrides import apply_overrides, get_overrides_for_video, manual_details_for_index
-from shared.labeling_queue import mark_video_done, try_finish_round
+from shared.labeling_queue import (
+    answers_path, load_answers, mark_video_done, model_paused, record_outage, requeue_later,
+    round_is_running, save_answers, try_finish_round, video_is_done, video_lock,
+)
 
 INDEX_BATCH_SIZE = 500
+SEARCH_LOOKUP_SIZE = 1000
 SEARCH_API_VERSION = "2024-05-01-preview"
 MAX_DEQUEUE_COUNT = 5  # matches host.json queues.maxDequeueCount
-
-
-class OverridesKeptChanging(Exception):
-    pass
+MAX_SERVICE_FAILURES = 5  # consecutive batches with no usable answer
+MAX_OUTAGES = 5  # videos stopped that way in one run: stop calling the model for the rest of the run
 
 
 def _blob_service() -> BlobServiceClient:
@@ -84,10 +89,14 @@ def _read_label_library() -> Dict[str, Any]:
 
 
 def _fetch_existing_labels(segment_keys: List[str]) -> Dict[str, Dict]:
-    """Fetch existing label assignments for this video's segment keys only."""
-    if not segment_keys:
-        return {}
+    """Fetch all keys before spending on a video, even if it spans several search pages."""
+    existing = {}
+    for start in range(0, len(segment_keys), SEARCH_LOOKUP_SIZE):
+        existing.update(_fetch_label_page(segment_keys[start:start + SEARCH_LOOKUP_SIZE]))
+    return existing
 
+
+def _fetch_label_page(segment_keys: List[str]) -> Dict[str, Dict]:
     endpoint = os.environ["SEARCH_ENDPOINT"].rstrip("/")
     admin_key = os.environ["SEARCH_ADMIN_KEY"]
     index_name = os.environ.get("SEARCH_INDEX", "segments")
@@ -105,8 +114,7 @@ def _fetch_existing_labels(segment_keys: List[str]) -> Dict[str, Dict]:
     }
     r = requests.post(url, headers=headers, json=body, timeout=60)
     if not r.ok:
-        logging.warning(f"Failed to fetch existing labels: {r.status_code}")
-        return existing
+        raise RuntimeError(f"Failed to fetch existing labels: {r.status_code}")
 
     for doc in r.json().get("value", []):
         seg_key = doc.get("segment_key", "")
@@ -149,11 +157,7 @@ def _build_docs(
         seg_id = s["segment_id"]
         segment_key = f"{video_id}_{seg_id}"
 
-        if segment_key not in existing_index:
-            logging.warning(f"Skipping {segment_key} — not found in search index, segment may not have been indexed")
-            continue
-
-        existing = existing_index.get(segment_key, {"pred_labels": [], "pred_label_details": []})
+        existing = existing_index[segment_key]
         seg_decisions = results_by_segment.get(seg_id, {})
         strip = always_strip | set(seg_decisions)
         kept_details = [d for d in existing["pred_label_details"] if isinstance(d, dict) and d.get("name") not in strip]
@@ -198,22 +202,132 @@ def _index_documents(docs: List[Dict[str, Any]]) -> None:
         raise RuntimeError(f"Search indexing had failures: {failed[:3]}")
 
 
-def main(msg: func.QueueMessage) -> None:
-    payload = json.loads(msg.get_body().decode("utf-8"))
-    blob_name = payload["blob_name"]
-    round_id = payload["round_id"]
-    label_defs = payload["label_defs"]
-    strip_names = set(payload["strip_names"])
+def _save_pending(labels_container: str, pending: List[Tuple[str, Dict]]) -> None:
+    """Save answers waiting in memory, dropping each from the list once it's stored."""
+    while pending:
+        save_answers(labels_container, *pending[0])
+        pending.pop(0)
 
-    labels_container = os.environ.get("LABELS_CONTAINER", "labels")
-    segments_container = os.environ.get("SEGMENTS_CONTAINER", "segments")
 
-    failed_labels: Set[str] = set()
-    retry_later = False
-    always_strip = strip_names - {d["name"] for d in label_defs}
+def _recovery_blob(labels_container: str, blob_name: str):
+    return _blob_service().get_blob_client(container=labels_container, blob=f"recovery/{blob_name}")
+
+
+def _restore_pending(labels_container: str, blob_name: str) -> None:
+    """Flush the last worker's unsaved batches before making any new calls.
+
+    Replaying an append after an interruption is safe: load_answers merges
+    by segment ID. Each original path includes the model and input hashes.
+    """
+    backup = _recovery_blob(labels_container, blob_name)
+    try:
+        pending = json.loads(backup.download_blob().readall())
+    except ResourceNotFoundError:
+        return
+    _save_pending(labels_container, pending)
+    backup.delete_blob()
+
+
+def _save_after_stop(labels_container: str, round_id: str, blob_name: str, pending: List[Tuple[str, Dict]]) -> bool:
+    """Retry briefly, then leave unsaved batches for the next queue delivery."""
+    for delay in (0, 2, 5):
+        time.sleep(delay)
+        try:
+            _save_pending(labels_container, pending)
+            return True
+        except Exception as e:
+            logging.warning("Could not save %s batches for %s: %s", len(pending), blob_name, e)
 
     try:
-        data = _read_json_blob(segments_container, blob_name)
+        record_outage(labels_container, round_id, "storage")
+    except Exception:
+        logging.exception("Could not record storage outage")
+
+    # A single block write can still work when appends fail.
+    try:
+        _recovery_blob(labels_container, blob_name).upload_blob(json.dumps(pending), overwrite=False)
+    except Exception:
+        logging.exception("Recovery write failed, indexing from memory")
+        return False
+    raise RuntimeError(f"Retry {blob_name} from saved recovery batches")
+
+
+def _ask_model(tasks: List[Tuple], answers: Dict[str, Dict[str, Dict]], blob_name: str, labels_container: str,
+               round_id: str, context: func.Context) -> bool:
+    """Save answers as they arrive. Return True if an outage stopped new calls."""
+    def judge(label_def, path, batch, batch_idx):
+        # Logs from worker threads reach App Insights only when tagged with this invocation
+        context.thread_local_storage.invocation_id = context.invocation_id
+        return judge_label_batch(label_def, batch, blob_name, batch_idx)
+
+    pending: List[Tuple[str, Dict]] = []
+    failures_in_a_row = 0
+    outage = False
+    stopped = False
+    remaining = iter(tasks)
+    with ThreadPoolExecutor(max_workers=GPT_WORKERS) as executor:
+        # A worker slot is returned only after its results have been checkpointed.
+        # A slow write must not let workers run ahead through the entire video.
+        futures = {}
+        while True:
+            while not stopped and len(futures) < GPT_WORKERS:
+                task = next(remaining, None)
+                if task is None:
+                    break
+                futures[executor.submit(judge, *task)] = task
+            if not futures:
+                break
+            done, _ = wait(futures, return_when=FIRST_COMPLETED)
+            for future in done:
+                label_def, path = futures.pop(future)[:2]
+                decisions, error = future.result()
+                if not decisions:
+                    # A content rejection is local to this batch. Empty or unreadable
+                    # output across batches is as costly as a service outage.
+                    if not isinstance(error, BadRequestError):
+                        failures_in_a_row += 1
+                        if failures_in_a_row >= MAX_SERVICE_FAILURES:
+                            stopped = outage = True
+                    continue
+                failures_in_a_row = 0
+                answers[label_def["name"]].update(decisions)
+                pending.append((path, decisions))
+            if pending and not stopped:
+                try:
+                    _save_pending(labels_container, pending)
+                except Exception as e:
+                    logging.warning(f"Saving answers for {blob_name} failed, so no new model calls: {e}")
+                    stopped = True
+
+    # Calls already in flight may have returned answers after we stopped.
+    if pending and not _save_after_stop(labels_container, round_id, blob_name, pending):
+        return True
+
+    # Short videos can fail before reaching the consecutive-failure threshold.
+    if outage or (failures_in_a_row and not any(answers.values())):
+        record_outage(labels_container, round_id, blob_name)
+        return True
+    return False
+
+
+def _label_video(payload: Dict[str, Any], labels_container: str, delivery: int,
+                 context: func.Context) -> Tuple[Dict[str, int], int]:
+    """Label one video. Returns ({label: missing answers}, number of segments not in search).
+
+    Raises if the queue should deliver the video again.
+    """
+    blob_name, round_id, label_defs = payload["blob_name"], payload["round_id"], payload["label_defs"]
+    names = [d["name"] for d in label_defs]
+    always_strip = set(payload["strip_names"]) - set(names)
+    segments: List[Dict] = []
+    answers: Dict[str, Dict[str, Dict]] = defaultdict(dict)
+
+    def missing_answers() -> Dict[str, int]:
+        counts = {name: sum(s["segment_id"] not in answers[name] for s in segments) for name in names}
+        return {name: count for name, count in counts.items() if count}
+
+    try:
+        data = _read_json_blob(os.environ.get("SEGMENTS_CONTAINER", "segments"), blob_name)
         if isinstance(data, dict):
             video_id = data.get("video_id")
             raw_segments = data.get("segments", [])
@@ -222,52 +336,49 @@ def main(msg: func.QueueMessage) -> None:
             raw_segments = data
         else:
             logging.warning(f"Unexpected JSON schema: {blob_name}")
-            return
+            return {}, 0
 
-        segments = [s for s in raw_segments if (s.get("text") or "").strip()]
-        if not video_id or not segments:
+        transcript = [s for s in raw_segments if (s.get("text") or "").strip()]
+        if not video_id or not transcript:
             logging.warning(f"No valid segments in {blob_name}")
-            return
+            return {}, 0
 
-        segment_keys = [f"{video_id}_{s['segment_id']}" for s in segments]
-        existing_index = _fetch_existing_labels(segment_keys)
+        existing_index = _fetch_existing_labels([f"{video_id}_{s['segment_id']}" for s in transcript])
+        if not existing_index:
+            # Deleting a video removes it from search but leaves its transcript
+            logging.warning(f"Skipping {blob_name}: the video isn't in the search index")
+            return {}, 0
+        segments = [s for s in transcript if f"{video_id}_{s['segment_id']}" in existing_index]
+        unindexed = len(transcript) - len(segments)
+
         label_library = _read_label_library()
         id_to_name = {
             l["label_id"]: l["name"] for l in label_library.get("labels", []) if l.get("is_active", True)
         }
 
-        # One task per (label, segment batch) — each GPT call judges a single
-        # label against a small batch of segments.
-        tasks = [
-            (label_def, segments[i:i + BATCH_SIZE], i)
-            for label_def in label_defs
-            for i in range(0, len(segments), BATCH_SIZE)
-        ]
+        # One task per (label, segment batch), only for segments without a saved answer
+        _restore_pending(labels_container, blob_name)
+        tasks = []
+        for label_def in label_defs:
+            path = answers_path(label_def, blob_name, transcript)
+            answers[label_def["name"]] = load_answers(labels_container, path)
+            unanswered = [s for s in segments if s["segment_id"] not in answers[label_def["name"]]]
+            tasks += [(label_def, path, unanswered[i:i + BATCH_SIZE], i) for i in range(0, len(unanswered), BATCH_SIZE)]
 
-        results_by_segment: Dict[str, Dict[str, Dict]] = defaultdict(dict)
+        # The last delivery only writes what's saved, so the run always closes
+        if tasks and delivery < MAX_DEQUEUE_COUNT and not model_paused(labels_container, round_id, MAX_OUTAGES):
+            outage = _ask_model(tasks, answers, blob_name, labels_container, round_id, context)
+            if not outage and (missing := missing_answers()):
+                raise RuntimeError(f"still missing answers for {len(missing)} labels")
 
-        with ThreadPoolExecutor(max_workers=GPT_WORKERS) as executor:
-            futures = {
-                executor.submit(process_label_batch, label_def, batch, blob_name, batch_idx): label_def["name"]
-                for label_def, batch, batch_idx in tasks
-            }
-            for future in as_completed(futures):
-                label_name = futures[future]
-                try:
-                    decisions = future.result()
-                except Exception as e:
-                    logging.warning(f"Label batch failed for '{label_name}' on {blob_name}: {e}")
-                    decisions = None
-                if decisions is None:
-                    failed_labels.add(label_name)
-                    continue
-                for seg_id, decision in decisions.items():
-                    results_by_segment[seg_id][label_name] = decision
-
+        answers_by_segment = {
+            s["segment_id"]: {name: answers[name][s["segment_id"]] for name in names if s["segment_id"] in answers[name]}
+            for s in segments
+        }
         overrides_by_segment = get_overrides_for_video(video_id)
         for _ in range(3):
             all_docs = _build_docs(
-                segments, video_id, always_strip, existing_index, results_by_segment,
+                segments, video_id, always_strip, existing_index, answers_by_segment,
                 overrides_by_segment, id_to_name,
             )
 
@@ -279,28 +390,42 @@ def main(msg: func.QueueMessage) -> None:
                 break
             overrides_by_segment = latest
         else:
-            raise OverridesKeptChanging(f"Manual label edits kept changing while indexing {blob_name}")
+            raise RuntimeError(f"Manual label edits kept changing while indexing {blob_name}")
 
         logging.info(f"Labeled {len(all_docs)} segments for {blob_name}")
+        missing = missing_answers()
+        if unindexed:
+            # Keep the indexed answers until the missing documents become searchable.
+            missing = {name: missing.get(name, 0) + unindexed for name in names}
+        return missing, unindexed
 
-    except OverridesKeptChanging as e:
-        if (msg.dequeue_count or 1) < MAX_DEQUEUE_COUNT:
-            logging.warning(f"{e}; leaving it for the queue to retry")
-            retry_later = True
-            raise
-        logging.error(f"{e}; giving up after {msg.dequeue_count} attempts")
-        failed_labels = {d["name"] for d in label_defs}
     except Exception as e:
+        if delivery < MAX_DEQUEUE_COUNT:
+            logging.warning(f"{blob_name} will be retried from its saved answers: {e}")
+            raise
         logging.exception(f"Failed to process {blob_name}: {e}")
-        failed_labels = {d["name"] for d in label_defs}
-    finally:
-        if not retry_later:
-            try:
-                mark_video_done(labels_container, round_id, blob_name, failed_labels)
-                try_finish_round(labels_container, round_id)
-            except Exception as e:
-                # Re-raise so the queue redelivers this message and tries again —
-                # marking a video done is idempotent (same path, overwrite), so a
-                # retry can't double-count or corrupt anything.
-                logging.exception(f"Failed to record progress for {blob_name}: {e}")
-                raise
+        # Nothing reached the search index, so every label is unfinished here even if it was answered
+        return {**dict.fromkeys(names, 0), **missing_answers()}, 0
+
+
+def main(msg: func.QueueMessage, context: func.Context) -> None:
+    body = msg.get_body().decode("utf-8")
+    payload = json.loads(body)
+    blob_name = payload["blob_name"]
+    round_id = payload["round_id"]
+    labels_container = os.environ.get("LABELS_CONTAINER", "labels")
+
+    with video_lock(labels_container, blob_name) as owned:
+        if not owned:
+            logging.warning(f"Another worker is labeling {blob_name}; checking again later")
+            requeue_later(body)
+            return
+        if not video_is_done(labels_container, round_id, blob_name):
+            # Finishing a round deletes its progress markers. Check the round after the marker.
+            if not round_is_running(labels_container, round_id):
+                return
+            failed_labels, unindexed = _label_video(payload, labels_container, msg.dequeue_count or 1, context)
+            mark_video_done(labels_container, round_id, blob_name, failed_labels, unindexed)
+
+    # If this raises, the queue delivers the message again and only this step repeats
+    try_finish_round(labels_container, round_id)

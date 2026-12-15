@@ -29,7 +29,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, Re
 from azure.storage.blob import BlobServiceClient
 
 from shared.label_revision import label_revision
-from shared.labeling_queue import count_done, enqueue_labeling_job
+from shared.labeling_queue import count_done, enqueue_labeling_job, run_has_stalled
 from shared.models import DEFAULT_TEXT_MODEL
 
 
@@ -79,11 +79,12 @@ def _read_labeling_status() -> Optional[Dict]:
         container = os.environ.get("LABELS_CONTAINER", "labels")
         bc = service.get_blob_client(container=container, blob="labeling_status.json")
         status = json.loads(bc.download_blob().readall())
-    except Exception:
+    except ResourceNotFoundError:
         return None
 
     if status.get("status") == "running" and status.get("round_id"):
         status["completed"] = count_done(container, status["round_id"])
+        status["stalled"] = run_has_stalled(status)
     return status
 
 
@@ -119,9 +120,15 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                                  for label in library.get("labels", [])]
             library["text_model"] = DEFAULT_TEXT_MODEL
 
-            status = _read_labeling_status()
-            if status:
-                library["labeling_status"] = status
+            # Progress is optional when browsing. A retry still needs a reliable
+            # status read below before it can safely start any work.
+            try:
+                status = _read_labeling_status()
+            except Exception:
+                logging.warning("Could not load labeling progress", exc_info=True)
+            else:
+                if status:
+                    library["labeling_status"] = status
 
             return func.HttpResponse(
                 json.dumps(library, ensure_ascii=False),
@@ -132,8 +139,36 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         # POST/PUT/DELETE/PATCH: Modify labels
         try:
             body = req.get_json()
-        except Exception:
-            body = {}
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return func.HttpResponse(json.dumps({"error": "Expected a JSON object."}),
+                                     mimetype="application/json", status_code=400)
+
+        # Older servers interpret every PATCH as a full reset. The UI sends
+        # retries as a nameless POST, which those servers safely reject.
+        if method in ("POST", "PATCH") and "only_missing" in body:
+            if (body["only_missing"] is not True or set(body) - {"only_missing", "retry_round"}
+                    or not isinstance(body.get("retry_round", ""), str)):
+                return func.HttpResponse(json.dumps({"error": "Invalid retry request."}),
+                                         mimetype="application/json", status_code=400)
+            try:
+                status = _read_labeling_status() or {}
+            except Exception:
+                logging.exception("Could not verify labeling status for retry")
+                return func.HttpResponse(json.dumps({"error": "Could not verify labeling status. Refresh and try again."}),
+                                         mimetype="application/json", status_code=503)
+            if "retry_round" in body and body["retry_round"] != status.get("round_id", ""):
+                return func.HttpResponse(json.dumps({"error": "Labeling status changed. Refresh before retrying."}),
+                                         mimetype="application/json", status_code=409)
+            library, _ = _read_label_json()
+            started = enqueue_labeling_job(library, retry_status=status)
+            message = "Labeling started." if started else "No new work started. Refresh to check labeling status."
+            return func.HttpResponse(json.dumps({"started": started, "message": message}),
+                                     mimetype="application/json", status_code=200)
+        if method == "PATCH" and (set(body) != {"rerun_all"} or body["rerun_all"] is not True):
+            return func.HttpResponse(json.dumps({"error": "A full rerun requires explicit confirmation."}),
+                                     mimetype="application/json", status_code=400)
         library, etag = _read_label_json()
 
         # POST: Add new label

@@ -15,7 +15,7 @@ from typing import Any, Dict
 import azure.functions as func
 from azure.storage.blob import BlobServiceClient
 
-from shared.gpt_labeling import BATCH_SIZE, process_label_batch
+from shared.gpt_labeling import BATCH_SIZE, page_deadline, process_label_batch
 from shared.label_revision import label_revision
 from shared.models import DEFAULT_TEXT_MODEL
 
@@ -35,6 +35,7 @@ def _error(message: str, status: int) -> func.HttpResponse:
 
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
+    deadline = page_deadline()
     try:
         body = req.get_json()
     except ValueError:
@@ -77,7 +78,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         "description": (body.get("description") or label["description"]).strip(),
         "examples": label.get("examples", []),
     }
-    results = process_label_batch(label_def, segments, "JudgeSegments", 0)
+    results = process_label_batch(label_def, segments, "JudgeSegments", 0, deadline=deadline)
     if results is None:
         return _error("The AI call failed after retries. Please try again.", 502)
 

@@ -43,7 +43,7 @@ from typing import Any, Dict, List, Set
 import azure.functions as func
 from azure.storage.blob import BlobServiceClient
 
-from shared.gpt_labeling import BATCH_SIZE, GPT_WORKERS, process_label_batch
+from shared.gpt_labeling import BATCH_SIZE, GPT_WORKERS, page_deadline, process_label_batch
 
 def _read_label_json() -> Dict[str, Any]:
     account = os.environ["AZURE_STORAGE_ACCOUNT"]
@@ -106,6 +106,7 @@ def _compute_metrics(expected_list: List[List[str]], predictions: List[List[str]
 
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
+    deadline = page_deadline()
     try:
         body = req.get_json()
         test_cases = body.get("test_cases", [])
@@ -146,7 +147,8 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         failed_labels: Set[str] = set()
         with ThreadPoolExecutor(max_workers=GPT_WORKERS) as executor:
             futures = {
-                executor.submit(process_label_batch, label_def, batch, "eval", batch_idx): label_def["name"]
+                executor.submit(process_label_batch, label_def, batch, "eval", batch_idx,
+                                deadline=deadline): label_def["name"]
                 for label_def, batch, batch_idx in tasks
             }
             for future in as_completed(futures):
