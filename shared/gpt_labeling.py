@@ -16,7 +16,7 @@ from shared.models import DEFAULT_TEXT_MODEL
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 10))
 GPT_WORKERS = int(os.environ.get("GPT_WORKERS", 5))
 GPT_TIMEOUT = float(os.environ.get("GPT_TIMEOUT", 180))
-PAGE_CALL_TIMEOUT = 45
+PAGE_CALL_TIMEOUT = 100
 MAX_ATTEMPTS = 6
 MAX_TIMEOUTS = 2  # a timed-out call is still billed, so stop retrying sooner
 MAX_BAD_ANSWERS = 3  # so is a call that comes back incomplete or unreadable
