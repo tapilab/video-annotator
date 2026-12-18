@@ -4,6 +4,7 @@
 
 import copy
 import hashlib
+import io
 import json
 import os
 import random
@@ -14,8 +15,11 @@ from datetime import datetime, timezone
 from typing import Dict, List
 from uuid import uuid4
 
+import openpyxl
 import pandas as pd
 import requests
+from openpyxl.styles import Alignment
+from openpyxl.worksheet.datavalidation import DataValidation
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -240,6 +244,49 @@ def sample_by_video(segments: List[Dict], limit: int) -> List[Dict]:
     return chosen
 
 
+def review_spreadsheet(labels: List[str], per_label: int) -> tuple:
+    """Return (xlsx bytes, rows written, labels short of passages, labels that failed)."""
+    progress = st.progress(0.0, text="Finding passages…")
+    chosen, failed = {}, []
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = {executor.submit(get_segments_with_label, label, max(200, per_label * 20), True): label
+                   for label in labels}
+        for n, future in enumerate(as_completed(futures), 1):
+            label = futures[future]
+            try:
+                usable = [s for s in future.result() if s["text"].strip()]
+                chosen[label] = sample_by_video(usable, per_label)
+            except Exception as e:
+                print(f"Sampling review passages failed for {label}: {type(e).__name__}")
+                failed.append(label)
+            progress.progress(n / len(labels), text=f"Finding passages… {n}/{len(labels)}")
+    progress.empty()
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Reviews"
+    sheet.append(["Segment Text", "Label", "Agree", "Comments"])
+    for label in sorted(chosen):
+        for segment in chosen[label]:
+            row = sheet.max_row + 1
+            for column, value in ((1, segment["text"].strip()), (2, label)):
+                cell = sheet.cell(row=row, column=column, value=value)
+                cell.data_type = "s"  # passage text starting with "=" must not become a formula
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+    rows = sheet.max_row - 1
+    if rows:
+        choices = DataValidation(type="list", formula1='"Yes,No"', allow_blank=True)
+        sheet.add_data_validation(choices)
+        choices.add(f"C2:C{rows + 1}")
+    sheet.freeze_panes = "A2"
+    for column, width in zip("ABCD", (90, 30, 10, 40)):
+        sheet.column_dimensions[column].width = width
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    short = sorted(label for label, segments in chosen.items() if len(segments) < per_label)
+    return buffer.getvalue(), rows, short, sorted(failed)
+
+
 def choose_test_segments(label: str, skip_texts: List[str], skip_keys: set) -> List[Dict]:
     """Video-balanced tagged candidates plus video-balanced hybrid search candidates."""
     skip = {t.strip() for t in skip_texts}
@@ -411,7 +458,7 @@ st.markdown(
     "Select a label in the results to see its reviewed passages and refine its definition."
 )
 
-with st.expander("How to format your spreadsheet", expanded=not applied_label):
+with st.expander("How to format your spreadsheet"):
     st.markdown(
         """Save your reviews as `.csv` or `.xlsx`. Use the exact headers below in the first row.
 For Excel, put the table on the first worksheet. Use one row per passage and label pair.
@@ -430,6 +477,38 @@ For Excel, put the table on the first worksheet. Use one row per passage and lab
 | The clinic is open Monday through Friday from nine to five. | Sleep advice | No | Only gives opening hours. |
 """
     )
+
+with st.expander("Create a review spreadsheet"):
+    st.markdown("Download passages the AI tagged, one label per row, for an expert to review. "
+                "They fill in **Agree** with Yes or No, and you upload the finished file below.")
+    sheet_catalog = cached_label_catalog()
+    label_names = sorted(sheet_catalog.get("labels", {}))
+    if not label_names:
+        cached_label_catalog.clear()
+        st.warning("Couldn't load the labels. Refresh the page to try again.")
+    else:
+        sheet_labels = st.multiselect("Labels", label_names, default=label_names, key="refine_sheet_labels")
+        per_label = st.number_input("Passages per label", min_value=1, max_value=10, value=3, step=1,
+                                    key="refine_sheet_count")
+        if st.button("Create spreadsheet", key="refine_create_sheet", disabled=not sheet_labels):
+            data, sheet_rows, short, failed_labels = review_spreadsheet(sheet_labels, int(per_label))
+            st.session_state.refine_sheet = {"data": data, "rows": sheet_rows, "short": short,
+                                             "failed": failed_labels, "per_label": int(per_label)}
+        sheet = st.session_state.get("refine_sheet")
+        if sheet:
+            if sheet["failed"]:
+                st.warning(f"Couldn't get passages for: {', '.join(sheet['failed'])}. Create the spreadsheet again to retry.")
+            if sheet["short"]:
+                st.info(f"Fewer than {sheet['per_label']} tagged passages were found for: {', '.join(sheet['short'])}.")
+            if sheet["rows"]:
+                st.download_button(
+                    f"Download spreadsheet ({sheet['rows']} passages)", sheet["data"],
+                    file_name=f"expert_review_{datetime.now():%Y-%m-%d}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    on_click="ignore", key="refine_download_sheet",
+                )
+            else:
+                st.warning("No tagged passages were found for the selected labels.")
 
 if not JUDGE_SEGMENTS_URL:
     st.error("JUDGE_SEGMENTS_URL must be configured in .env")

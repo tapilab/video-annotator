@@ -221,7 +221,15 @@ def get_label_counts() -> Dict[str, int]:
         return {}
 
 
-def get_segments_with_label(label: str, limit: int = 2000) -> List[Dict]:
+def _ai_applied(doc: Dict, label: str) -> bool:
+    try:
+        details = json.loads(doc.get("pred_label_details") or "[]")
+    except ValueError:
+        return False
+    return any(isinstance(d, dict) and d.get("name") == label and d.get("applied") for d in details)
+
+
+def get_segments_with_label(label: str, limit: int = 2000, ai_only: bool = False) -> List[Dict]:
     """Draw candidates from random windows in up to 20 randomly selected videos."""
     if not SEARCH_ENDPOINT or not SEARCH_ADMIN_KEY or limit <= 0:
         return []
@@ -244,7 +252,7 @@ def get_segments_with_label(label: str, limit: int = 2000) -> List[Dict]:
         payload = {
             "search": "*",
             "filter": f"{label_filter} and video_id eq '{video_id}'",
-            "select": "segment_key,text,video_id",
+            "select": "segment_key,text,video_id,pred_label_details",
             "orderby": "segment_id asc",
             "top": top,
             "skip": random.randint(0, min(100000, max(0, video["count"] - top))),
@@ -252,6 +260,9 @@ def get_segments_with_label(label: str, limit: int = 2000) -> List[Dict]:
         r = requests.post(url, headers=headers, json=payload, timeout=30)
         r.raise_for_status()
         docs = r.json().get("value", [])
+        if ai_only:
+            # The visible label list also includes labels people added by hand
+            docs = [d for d in docs if _ai_applied(d, label)]
         return [{"segment_key": d["segment_key"], "text": d.get("text") or "", "video_id": d["video_id"]}
                 for d in docs]
 
