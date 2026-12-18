@@ -3,9 +3,10 @@ JudgeSegments - Judge one batch of segments against one label
 
 Input: POST {"label_name": "...", "description": "<optional replacement>",
              "expected_label_revision": "<optional>", "expected_model": "<optional>",
+             "expected_batch_size": <optional int>,
              "segments": [{"segment_id": "...", "text": "..."}, ...]}  (at most BATCH_SIZE segments)
 Output: {"results": {segment_id: {"applied": bool, "rationale": str}}}
-Returns 409 if an expected revision or model has changed.
+Returns 409 if an expected revision, model or batch size has changed.
 """
 
 import json
@@ -47,6 +48,9 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
     expected_model = body.get("expected_model")
     if expected_model is not None and expected_model != DEFAULT_TEXT_MODEL:
         return _error("The judging model changed. Start a fresh comparison.", 409)
+    expected_batch_size = body.get("expected_batch_size")
+    if expected_batch_size is not None and expected_batch_size != BATCH_SIZE:
+        return _error("The batch size changed. Start a fresh comparison.", 409)
 
     label_name = (body.get("label_name") or "").strip()
     segments = [

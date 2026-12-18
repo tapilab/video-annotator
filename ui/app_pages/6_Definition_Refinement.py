@@ -29,7 +29,6 @@ JUDGE_SEGMENTS_URL = os.environ.get("JUDGE_SEGMENTS_URL", "")
 REWRITE_DEFINITION_URL = os.environ.get("REWRITE_DEFINITION_URL", "")
 MANAGE_LABELS_URL = os.environ.get("MANAGE_LABELS_URL", "")
 APP_TITLE = "VANTAGE-AI: Video ANnotation, TAGging & Exploration"
-BATCH_SIZE = 10  # most segments JudgeSegments accepts per request
 WORKERS = 5
 AGREE_VALUES = {"true", "1", "yes", "y", "x"}
 COPY_RUN = 5  # words in a row shared with an expert sample that count as copied
@@ -62,9 +61,11 @@ def cached_label_catalog() -> Dict:
         r.raise_for_status()
         data = r.json()
         labels = {label["name"]: label for label in data["labels"]}
-        if not data["text_model"] or any(not label.get("revision") for label in labels.values()):
-            raise ValueError("The label service did not return revision and model metadata.")
-        return {"labels": labels, "text_model": data["text_model"]}
+        batch_size = data.get("batch_size")
+        if not data["text_model"] or any(not label.get("revision") for label in labels.values()) or \
+                not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("The label service did not return revision, model and batch size metadata.")
+        return {"labels": labels, "text_model": data["text_model"], "batch_size": batch_size}
     except Exception as e:
         print(f"Label lookup failed: {type(e).__name__}")
         return {}
@@ -122,11 +123,13 @@ def read_expert_file(file) -> List[Dict]:
     return rows
 
 
-def judge_items(label: str, description: str | None, items: List[tuple], revision: str, model: str) -> requests.Response:
+def judge_items(label: str, description: str | None, items: List[tuple], revision: str, model: str,
+                batch_size: int) -> requests.Response:
     body = {
         "label_name": label,
         "expected_label_revision": revision,
         "expected_model": model,
+        "expected_batch_size": batch_size,
         "segments": [{"segment_id": item_id, "text": text} for item_id, text in items],
     }
     if description is not None:
@@ -134,7 +137,7 @@ def judge_items(label: str, description: str | None, items: List[tuple], revisio
     return requests.post(JUDGE_SEGMENTS_URL, json=body, timeout=240)
 
 
-def run_comparison(rows: List[Dict], revisions: Dict[str, str], model: str) -> None:
+def run_comparison(rows: List[Dict], revisions: Dict[str, str], model: str, batch_size: int) -> None:
     """Judge every row against its own label, updating rows in place, with a progress bar."""
     by_label: Dict[str, List[int]] = {}
     for i, r in enumerate(rows):
@@ -143,14 +146,14 @@ def run_comparison(rows: List[Dict], revisions: Dict[str, str], model: str) -> N
             by_label.setdefault(label, []).append(i)
         else:
             r["status"] = "unknown_label"
-    tasks = [(label, idxs[s:s + BATCH_SIZE]) for label, idxs in by_label.items()
-             for s in range(0, len(idxs), BATCH_SIZE)]
+    tasks = [(label, idxs[s:s + batch_size]) for label, idxs in by_label.items()
+             for s in range(0, len(idxs), batch_size)]
 
     progress = st.progress(0.0, text="Checking samples…")
     with ThreadPoolExecutor(max_workers=WORKERS) as executor:
         futures = {
             executor.submit(judge_items, label, None, [(str(i), rows[i]["text"]) for i in idxs],
-                            revisions[label], model): (label, idxs)
+                            revisions[label], model, batch_size): (label, idxs)
             for label, idxs in tasks
         }
         for n, future in enumerate(as_completed(futures), 1):
@@ -286,11 +289,13 @@ def run_test(label: str, run: Dict) -> None:
     tasks = []
     for version, desc in run["descriptions"].items():
         items = [(key, row["text"]) for key, row in records.items() if row["decisions"][version] is None]
-        tasks.extend((version, desc, items[s:s + BATCH_SIZE]) for s in range(0, len(items), BATCH_SIZE))
+        size = inputs["batch_size"]
+        tasks.extend((version, desc, items[s:s + size]) for s in range(0, len(items), size))
     progress = st.progress(0.0, text="Testing…")
     with ThreadPoolExecutor(max_workers=WORKERS) as executor:
         futures = {
-            executor.submit(judge_items, label, desc, batch, inputs["label_revision"], inputs["judge_model"]):
+            executor.submit(judge_items, label, desc, batch, inputs["label_revision"], inputs["judge_model"],
+                            inputs["batch_size"]):
                 (version, batch)
             for version, desc, batch in tasks
         }
@@ -454,7 +459,7 @@ if uploaded:
     if file_changed or file_hash is None:
         file_hash = hashlib.sha256(uploaded.getvalue()).hexdigest()
     revisions = {name: label["revision"] for name, label in catalog["labels"].items()}
-    cache_key = hashlib.sha256(json.dumps([file_hash, revisions, catalog["text_model"]],
+    cache_key = hashlib.sha256(json.dumps([file_hash, revisions, catalog["text_model"], catalog["batch_size"]],
                                           sort_keys=True).encode()).hexdigest()
 
 if uploaded and (file_changed or cache_key != st.session_state.get("refine_comparison_key")):
@@ -474,7 +479,7 @@ if uploaded and (file_changed or cache_key != st.session_state.get("refine_compa
         if not new_rows:
             st.error("The file has no rows with both segment text and a label.")
             st.stop()
-        run_comparison(new_rows, revisions, catalog["text_model"])
+        run_comparison(new_rows, revisions, catalog["text_model"], catalog["batch_size"])
         if any(r["status"] == "inputs_changed" for r in new_rows):
             cached_label_catalog.clear()
             st.warning("The label settings changed during the expert comparison. Run the comparison again.")
@@ -629,6 +634,7 @@ inputs = {
     "expert_file_hash": st.session_state.get("refine_file_hash"),
     "label_revision": current["revision"],
     "judge_model": catalog["text_model"],
+    "batch_size": catalog["batch_size"],
     "candidates": edited,
 }
 run = runs.get(label)

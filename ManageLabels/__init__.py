@@ -28,6 +28,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient
 
+from shared.gpt_labeling import BATCH_SIZE
 from shared.label_revision import label_revision
 from shared.labeling_queue import count_done, enqueue_labeling_job, run_has_stalled
 from shared.models import DEFAULT_TEXT_MODEL
@@ -119,6 +120,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             library["labels"] = [{**label, "revision": label_revision(label)}
                                  for label in library.get("labels", [])]
             library["text_model"] = DEFAULT_TEXT_MODEL
+            library["batch_size"] = BATCH_SIZE
 
             # Progress is optional when browsing. A retry still needs a reliable
             # status read below before it can safely start any work.
