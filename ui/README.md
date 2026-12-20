@@ -196,7 +196,4 @@ az containerapp update -g video-annotator-robot -n video-annotator-ui \
     AZURE_STORAGE_ACCOUNT="..." AZURE_STORAGE_KEY="..."
 ```
 
-The Dockerfile still installs ffmpeg and the Azure Speech SDK. The current
-website code doesn't use either.
-
 Live site: <https://video-annotator-ui.grayglacier-6a0411f0.eastus.azurecontainerapps.io/>

@@ -11,7 +11,7 @@ batch transcription API. It handles:
 
 Architecture Role:
 - Core shared library for all transcription operations
-- Used by TranscribeHttp and SegmentTranscript Azure Functions
+- Used by TranscribeHttp, tests/test_transcribe.py and scripts/make_sas.py
 - Provides normalized transcript format (utterances with timestamps)
 - Handles complex Speech API response formats and edge cases
 

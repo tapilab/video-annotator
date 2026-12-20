@@ -5,7 +5,7 @@ This module provides helper functions for working with Azure Blob Storage,
 specifically for writing JSON data to blob containers.
 
 Architecture Role:
-- Shared utility used by Azure Functions (TranscribeHttp, SegmentTranscript)
+- Shared utility used by TranscribeHttp
 - Handles blob uploads with automatic container creation
 - Provides consistent JSON serialization and blob path formatting
 

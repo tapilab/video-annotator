@@ -6,7 +6,7 @@ into fixed-duration segments (default 30 seconds). It handles overlapping
 utterances across segment boundaries and preserves timing information.
 
 Architecture Role:
-- Shared logic used by TranscribeHttp and SegmentTranscript functions
+- Shared logic used by TranscribeHttp
 - Converts utterance-level transcripts into time-aligned segments
 - Ensures segments contain all utterances that overlap their time windows
 

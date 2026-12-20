@@ -167,8 +167,7 @@ elif source_type == "Upload from URL":
     url_input = st.text_input(
         "Media URL",
         placeholder=(
-            "https://youtube.com/watch?v=... , "
-            "https://tulane.app.box.com/file/... , "
+            "https://tulane.app.box.com/file/... "
             "or https://example.com/audio.mp3"
         ),
     )
@@ -176,20 +175,18 @@ elif source_type == "Upload from URL":
         media_url = url_input.strip()
         video_id = generate_video_id(url_input)
         detected_source_type = detect_url_type(url_input.strip())
-        if detected_source_type == "youtube":
-            st.success("🎬 YouTube URL detected")
-        elif detected_source_type == "box":
+        if detected_source_type == "box":
             if "/file/" in url_input:
                 st.warning(
                     "📦 **Box viewer link detected.** "
                     "Please ensure the file is shared to 'people with the link', 'can view or download'")
             else:
                 st.info("📦 Box URL detected")
-        elif detected_source_type == "direct":
+        elif detected_source_type in ("direct", "youtube"):
             st.success("✅ URL validated")
         else:
             media_url = None
-            st.error("❌ This doesn't look like a valid YouTube, Box, or direct media link.")
+            st.error("❌ This doesn't look like a valid Box or direct media link.")
 
 # ---------------------------------------------------------------------------
 # Batch CSV Upload
@@ -238,9 +235,8 @@ elif source_type == "📁 Batch CSV Upload":
                 for i, url in enumerate(urls_to_process[:10], 1):
                     url_type = detect_url_type(url)
                     icon = (
-                        "🎬" if url_type == "youtube"
-                        else "📦" if url_type == "box"
-                        else "📄" if url_type == "direct"
+                        "📦" if url_type == "box"
+                        else "📄" if url_type in ("direct", "youtube")
                         else "❓"
                     )
                     st.text(f"{i}. {icon} {url[:80]}...")

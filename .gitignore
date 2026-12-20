@@ -1,5 +1,8 @@
 local.settings.json
 .DS_Store
+# Box importer files (contain open Box links)
+videos.jsonl
+pipeline_state.json
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

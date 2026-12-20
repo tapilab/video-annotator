@@ -351,7 +351,7 @@ def render_hit(hit_idx: int, i: int, h: dict, label_by_name: dict) -> None:
             if link_type == "Internal storage (no public link)":
                 st.info("📁 This video was uploaded directly — no playback link is available for it.")
             else:
-                st.warning("No playback link available yet — try the sidebar's refresh cache button.")
+                st.warning("No playback link is stored for this video.")
         else:
             link_cols = st.columns([2, 2])
 
@@ -377,7 +377,7 @@ def _render_how_to_use() -> None:
     with st.expander("How to use this app", expanded=False):
         st.markdown(
             """
-            1. **Upload**: Open the **Upload** page and submit a file from your computer, a URL (YouTube, Box, or a direct link), or a CSV with one video URL per row for a batch upload.
+            1. **Upload**: Open the **Upload** page and submit a file from your computer, a URL (Box or a direct link), or a CSV with one video URL per row for a batch upload.
             2. **Check on progress**: Use **Manage Videos** → **Pending Uploads** to see which videos are still transcribing, and **Browse & Manage** to view, delete, or export videos that are already done.
             3. **Create labels**: In **Label Management**, define your own labels (for example, vaccine skepticism or trust messaging), with an optional description and example passages. Adding or editing a label automatically queues it to be applied to every video's segments.
             4. **Check labeling accuracy** (optional): **Label Evaluation** is a separate tool for testing how well the AI's labeling matches your own judgment — upload a CSV of text you've manually labeled yourself, and it reports precision/recall/F1 per label.
@@ -386,7 +386,7 @@ def _render_how_to_use() -> None:
 
             **Tips**
             - You can search with just labels (no text query) by selecting one or more labels in the sidebar.
-            - Video metadata refreshes automatically every couple of minutes, or click the sidebar's refresh button for it immediately.
+            - New videos and labels can take up to two minutes to appear in the filters.
             """
         )
 
