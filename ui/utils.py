@@ -337,37 +337,61 @@ def delete_video_by_id(video_id: str) -> bool:
 # This is what replaced the old "watch a progress bar" behavior.
 # =============================================================================
 
-def get_pending_uploads() -> Dict[str, Any]:
-    """Read the pending-uploads tracking file. Returns {} if none exists yet."""
+def get_pending_uploads() -> Tuple[Dict[str, Any], Optional[str]]:
+    """Read the jobs and the version of pending.json they came from."""
     if not AZURE_STORAGE_KEY:
-        return {}
-    try:
-        service = BlobServiceClient(
-            account_url=f"https://{AZURE_STORAGE_ACCOUNT}.blob.core.windows.net",
-            credential=AZURE_STORAGE_KEY,
-        )
-        bc = service.get_blob_client(container=PENDING_CONTAINER, blob="pending.json")
-        return json.loads(bc.download_blob().readall())
-    except ResourceNotFoundError:
-        return {}  # no pending uploads yet - this is the normal, expected case
-    except Exception as e:
-        print(f"get_pending_uploads failed: {e}")
-        st.error("Couldn't check pending uploads right now — storage didn't respond. Please try again in a moment.")
-        return {}
-
-
-def save_pending_uploads(pending: Dict[str, Any]) -> None:
-    """Write the pending-uploads tracking file."""
+        raise RuntimeError("Storage is not configured")
     service = BlobServiceClient(
         account_url=f"https://{AZURE_STORAGE_ACCOUNT}.blob.core.windows.net",
         credential=AZURE_STORAGE_KEY,
     )
-    try:
-        service.get_container_client(PENDING_CONTAINER).create_container()
-    except Exception:
-        pass
     bc = service.get_blob_client(container=PENDING_CONTAINER, blob="pending.json")
-    bc.upload_blob(json.dumps(pending, ensure_ascii=False), overwrite=True)
+    try:
+        download = bc.download_blob()
+    except ResourceNotFoundError:
+        return {}, None
+    jobs = json.loads(download.readall())
+    if not isinstance(jobs, dict):
+        raise ValueError("Invalid pending uploads file")
+    return jobs, download.properties.etag
+
+
+def save_pending_uploads(original: Dict, updated: Dict, etag: Optional[str]) -> None:
+    """On conflict, apply only our changes to the latest pending jobs."""
+    if updated == original:
+        return
+    service = BlobServiceClient(
+        account_url=f"https://{AZURE_STORAGE_ACCOUNT}.blob.core.windows.net",
+        credential=AZURE_STORAGE_KEY,
+    )
+    bc = service.get_blob_client(container=PENDING_CONTAINER, blob="pending.json")
+    additions = {vid: job for vid, job in updated.items() if original.get(vid) != job}
+    removals = original.keys() - updated.keys()
+    current = original
+    for attempt in range(5):
+        merged = current.copy()
+        for vid in removals:
+            if current.get(vid) == original[vid]:
+                del merged[vid]
+        for vid, job in additions.items():
+            if vid in current and current[vid] != original.get(vid) and current[vid] != job:
+                raise ValueError("A newer job is already pending for this video")
+            merged[vid] = job
+        if merged == current:
+            return
+        if etag is None:
+            try:
+                service.get_container_client(PENDING_CONTAINER).create_container()
+            except ResourceExistsError:
+                pass
+        condition = {"etag": etag, "match_condition": MatchConditions.IfNotModified} if etag else {}
+        try:
+            bc.upload_blob(json.dumps(merged, ensure_ascii=False), overwrite=bool(condition), **condition)
+            return
+        except (ResourceExistsError, ResourceModifiedError):
+            if attempt == 4:
+                raise
+            current, etag = get_pending_uploads()
 
 
 def save_refinement_reviews(records: List[Dict]) -> None:
@@ -409,11 +433,16 @@ def load_refinement_reviews() -> List[Dict]:
 # VIDEO ID GENERATION
 # =============================================================================
 
-def generate_video_id(filename: str) -> str:
+def generate_video_id(filename: str, file_bytes: Optional[bytes] = None) -> str:
     clean_name = Path(filename).stem
     clean_name = re.sub(r'[^\w\s-]', '', clean_name)
     clean_name = re.sub(r'[-\s]+', '_', clean_name)
-    hash_suffix = hashlib.md5(clean_name.encode()).hexdigest()[:8]
+    # The stem alone cannot distinguish different URLs or same-named files.
+    digest = hashlib.md5(filename.strip().encode())
+    if file_bytes is not None:
+        digest.update(b"\0")
+        digest.update(file_bytes)
+    hash_suffix = digest.hexdigest()[:8]
     return f"vid_{clean_name[:50]}_{hash_suffix}"
 
 

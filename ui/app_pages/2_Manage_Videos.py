@@ -82,7 +82,10 @@ if st.session_state.get('pending_delete'):
     else:
         st.session_state.delete_error = vid_to_delete
 
-pending = get_pending_uploads()
+try:
+    pending, pending_etag = get_pending_uploads()
+except Exception:
+    pending = None
 pending_tab_label = f"Pending Uploads ({len(pending)})" if pending else "Pending Uploads"
 tab_browse, tab_pending = st.tabs(["Browse & Manage", pending_tab_label])
 
@@ -229,7 +232,9 @@ with tab_pending:
         for level, msg in check_summary['log']:
             getattr(st, level)(msg)
 
-    if not pending:
+    if pending is None:
+        st.error("Could not read pending uploads. Please try again in a moment.")
+    elif not pending:
         st.caption("No videos currently processing.")
     else:
         if st.button("Check Pending Uploads"):
@@ -285,7 +290,10 @@ with tab_pending:
                 "failed": failed,
                 "log": log,
             }
-            save_pending_uploads(updated_pending)
+            try:
+                save_pending_uploads(pending, updated_pending, pending_etag)
+            except Exception:
+                log.append(("error", "Could not update pending uploads. Completed jobs may still appear."))
             st.rerun()
 
         for vid, info in pending.items():

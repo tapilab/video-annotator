@@ -42,8 +42,8 @@ class WebsiteTests(unittest.TestCase):
         self.status = {}
         stack.enter_context(patch.multiple(
             utils, SEARCH_FN_URL="http://mock/SEARCH", SEARCH_ENDPOINT="http://mock/index",
-            SEARCH_ADMIN_KEY="fake", AZURE_STORAGE_KEY="fake", get_pending_uploads=lambda: self.pending.copy(),
-            save_pending_uploads=lambda value: setattr(self, "pending", value),
+            SEARCH_ADMIN_KEY="fake", AZURE_STORAGE_KEY="fake", get_pending_uploads=lambda: (self.pending.copy(), "etag"),
+            save_pending_uploads=lambda original, value, etag: setattr(self, "pending", value),
             get_stored_videos=lambda **kw: [self.video], get_label_counts=lambda: {"Reading": 1},
         ))
         stack.enter_context(patch.object(st, "file_uploader", side_effect=lambda *a, **kw: self.upload))
@@ -128,7 +128,7 @@ class WebsiteTests(unittest.TestCase):
     def test_csv_upload_to_pending_and_index(self):
         self.page("1_Upload")
         self.app.radio[0].set_value("📁 Batch CSV Upload").run()
-        self.csv("url\nhttps://example.invalid/first.mp3\nhttps://example.invalid/second.mp3\n")
+        self.csv("url\nhttps://example.invalid/one/interview.mp3\nhttps://example.invalid/two/interview.mp3\n")
         self.click("🚀 Submit 2 Videos for Transcription")
         self.assertEqual(len(self.pending), 2)
         self.upload = None

@@ -110,19 +110,27 @@ def submit_video(source_type: str, source_url: str, video_id: str,
         if error:
             return video_id, f"Staging failed: {error}"
 
+    try:
+        pending, etag = get_pending_uploads()
+    except Exception:
+        return video_id, "Could not read pending uploads. Transcription was not submitted."
+
     job_url, error = submit_transcription(media_url, video_id)
     if error:
         return video_id, f"Transcription submit failed: {error}"
 
-    pending = get_pending_uploads()
-    pending[video_id] = {
+    updated = pending.copy()
+    updated[video_id] = {
         "job_url": job_url,
         "source_url": source_url,
         "source_type": source_type,
         "video_name": video_name,
         "submitted_at": datetime.now(timezone.utc).isoformat(),
     }
-    save_pending_uploads(pending)
+    try:
+        save_pending_uploads(pending, updated, etag)
+    except Exception:
+        return video_id, "Transcription started but the pending job could not be saved."
     return video_id, None
 
 
@@ -157,7 +165,7 @@ if source_type == "File Upload":
         if uploaded_file:
             file_bytes = uploaded_file.getvalue()
             uploaded_filename = uploaded_file.name
-            video_id = generate_video_id(uploaded_file.name)
+            video_id = generate_video_id(uploaded_file.name, file_bytes)
             detected_source_type = "upload"
 
 # ---------------------------------------------------------------------------
