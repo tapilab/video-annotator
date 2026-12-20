@@ -43,7 +43,8 @@ need no keys. To run just the tests closest to your change:
 | --- | --- |
 | `python -m unittest discover -s tests -p 'test_ui_pages.py'` | Opens every page and checks the requests it would send |
 | `python -m unittest discover -s tests -p 'test_label_run.py'` | Whole labeling runs with failures injected: crashes, timeouts, storage errors. Checks that retries never pay twice for the same answer. |
-| `python -m unittest discover -s tests -p 'test_refinement_*.py'` | Definition Refinement: drafts, label changes during a test, two reviewers saving at once |
+| `python -m unittest discover -s tests -p 'test_labeling_model.py'` | AI calls: which model is used, timeouts, waiting and retrying after rate limits, and when to give up |
+| `python -m unittest discover -s tests -p 'test_refinement_*.py'` | Definition Refinement: sampling test passages, scoring, drafts, label changes during a test, two reviewers saving at once |
 
 Not everything in `tests/` is offline. [test_transcribe.py](../tests/test_transcribe.py),
 when run directly, and the `.sh` scripts send real requests to Azure. Read them
@@ -177,8 +178,8 @@ Two quirks to know about:
 - It submits every new file at once. `MAX_ACTIVE` only limits how many it
   checks on in each pass.
 
-`videos.jsonl` and `pipeline_state.json` contain open Box links. Git doesn't
-ignore them, so be careful not to commit them.
+`videos.jsonl` and `pipeline_state.json` contain open Box links, so they're in
+`.gitignore`. Don't share them.
 
 ## Other scripts
 
