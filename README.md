@@ -68,8 +68,9 @@ passage, its timestamp and a link to the source.
 data.** The URLs in `ui/.env` point at real Azure services. Unless you've been
 told otherwise, assume they're the same ones the live site uses. Searching and
 browsing are safe. Uploading videos, adding or editing labels, re-running
-labels, evaluations and definition refinement all change shared data, and most
-of them cost money because they call paid AI or speech services.
+labels and definition refinement all change shared data, and most of them
+cost money because they call paid AI or speech services. Label Evaluation
+makes paid AI calls but leaves stored labels unchanged.
 
 ## The pages
 

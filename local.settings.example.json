@@ -1,0 +1,37 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AzureWebJobsStorage": "",
+    "AZURE_STORAGE_ACCOUNT": "",
+    "AZURE_STORAGE_KEY": "",
+    "INPUT_CONTAINER": "speech-input",
+    "OUTPUT_CONTAINER": "speech-output",
+    "SEGMENTS_CONTAINER": "segments",
+    "LABELS_CONTAINER": "labels",
+    "LABEL_QUEUE_NAME": "label-jobs",
+
+    "SPEECH_KEY": "",
+    "SPEECH_REGION": "eastus",
+    "SPEECH_ENDPOINT": "",
+    "SPEECH_API_VERSION": "2024-11-15",
+
+    "EMBEDDINGS_ENDPOINT": "",
+    "EMBEDDINGS_KEY": "",
+    "EMBEDDINGS_DEPLOYMENT": "",
+    "EMBEDDINGS_API_VERSION": "2024-10-21",
+
+    "SEARCH_ENDPOINT": "",
+    "SEARCH_ADMIN_KEY": "",
+    "SEARCH_QUERY_KEY": "",
+    "SEARCH_INDEX": "segments",
+    "SEARCH_API_VERSION": "2024-05-01-preview",
+
+    "PROXY_BASE_URL": "",
+    "FUNCTION_HOST_KEY": "",
+    "TEXT_MODEL": "gpt-5-mini",
+    "BATCH_SIZE": "10",
+    "GPT_WORKERS": "5",
+    "GPT_TIMEOUT": "180"
+  }
+}

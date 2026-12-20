@@ -219,10 +219,10 @@ answers or a request the AI service rejects.
 
 Answers are saved under `labels/answers/` and reused only when the label's
 name, description and examples, the model and the video's passage text are all
-unchanged. **The prompt isn't part of that check.** After changing the prompt in
-`gpt_labeling.py`, old answers can still be reused, so redo the labels with
-**Re-run all labels** to see the effect. Saved answers for a label are deleted
-once it has finished on every video.
+unchanged. **The prompt isn't part of that check.** If you change the prompt
+in `gpt_labeling.py`, even **Re-run all labels** can reuse answers saved by
+an incomplete run. Results can then mix answers from the old and new prompts.
+Saved answers for a label are deleted once it has finished on every video.
 
 ### If saving answers fails
 
